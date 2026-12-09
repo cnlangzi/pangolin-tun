@@ -978,7 +978,8 @@ mod tests {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(TUNNEL_VERSION_HEADER))
             .map(|(_, v)| v.as_str());
-        assert_eq!(version, Some(TUNNEL_PROTOCOL_VERSION.to_string().as_str()));
+        let expected = TUNNEL_PROTOCOL_VERSION.to_string();
+        assert_eq!(version, Some(expected.as_str()));
     }
 
     /// The `Debug` impl redacts the bearer token — a log line that

@@ -16,8 +16,13 @@ use pangolin_tun::{
 };
 
 /// The host the tun runs on, as the tun reports it.
+///
+/// The name is read the way the client reads it: the platform call
+/// panics when it fails on Windows, and a host that cannot name itself
+/// simply reports none.
 fn expected_hostname() -> Option<String> {
-    sanitize_hostname(&gethostname::gethostname().to_string_lossy())
+    let name = std::panic::catch_unwind(gethostname::gethostname).ok()?;
+    sanitize_hostname(&name.to_string_lossy())
 }
 
 /// The AUTH line the tun writes on the control stream carries the
