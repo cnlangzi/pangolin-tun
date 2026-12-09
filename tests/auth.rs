@@ -10,9 +10,15 @@ use common::{
     AuthReply, DEADLINE, Gateway, LONG_DEADLINE, NAME, QuicMode, TOKEN, UpgradeReply, client,
 };
 use pangolin_tun::{
-    Error, SessionOutcome, TUNNEL_PROTOCOL_VERSION, TUNNEL_VERSION_HEADER, TransportKind,
-    TransportSelector, protocol_version_mismatch,
+    Error, SessionOutcome, TUNNEL_HOSTNAME_HEADER, TUNNEL_PID_HEADER, TUNNEL_PROTOCOL_VERSION,
+    TUNNEL_VERSION_HEADER, TransportKind, TransportSelector, protocol_version_mismatch,
+    sanitize_hostname,
 };
+
+/// The host the tun runs on, as the tun reports it.
+fn expected_hostname() -> Option<String> {
+    sanitize_hostname(&gethostname::gethostname().to_string_lossy())
+}
 
 /// The AUTH line the tun writes on the control stream carries the
 /// token, the tun's name and the protocol version.
@@ -27,9 +33,32 @@ async fn the_quic_auth_line_carries_the_token_the_name_and_the_version() {
         .await
         .expect("the gateway must not hang");
 
-    assert_eq!(session.auth.0, TOKEN);
-    assert_eq!(session.auth.1, NAME);
-    assert_eq!(session.auth.2, TUNNEL_PROTOCOL_VERSION);
+    assert_eq!(session.auth.token, TOKEN);
+    assert_eq!(session.auth.name, NAME);
+    assert_eq!(session.auth.version, TUNNEL_PROTOCOL_VERSION);
+
+    session.close();
+    tokio::time::timeout(DEADLINE, task)
+        .await
+        .expect("the session must not hang")
+        .expect("the client must not panic");
+}
+
+/// The AUTH line the tun writes on the control stream carries the
+/// tun's process id and the host it runs on.
+#[tokio::test]
+async fn the_quic_auth_line_carries_the_pid_and_the_hostname() {
+    let gateway = Gateway::bind(QuicMode::Serve, AuthReply::Accept, UpgradeReply::Accept).await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = client(dir.path(), &gateway, TransportSelector::Quic);
+
+    let task = tokio::spawn(async move { client.connect_once().await });
+    let session = tokio::time::timeout(DEADLINE, gateway.accept_quic())
+        .await
+        .expect("the gateway must not hang");
+
+    assert_eq!(session.auth.pid, Some(std::process::id()));
+    assert_eq!(session.auth.hostname, expected_hostname());
 
     session.close();
     tokio::time::timeout(DEADLINE, task)
@@ -180,6 +209,56 @@ async fn the_upgrade_request_carries_the_token_the_name_and_the_version() {
         .map(|(_, value)| value.as_str());
     let expected = TUNNEL_PROTOCOL_VERSION.to_string();
     assert_eq!(version, Some(expected.as_str()));
+
+    session.tunnel.as_ref().unwrap().bridge_abort.abort();
+    tokio::time::timeout(DEADLINE, task)
+        .await
+        .expect("the session must not hang")
+        .expect("the client must not panic");
+}
+
+/// The upgrade request carries the tun's process id and the host it
+/// runs on.
+#[tokio::test]
+async fn the_upgrade_request_carries_the_pid_and_the_hostname() {
+    let gateway = Gateway::bind(QuicMode::Serve, AuthReply::Accept, UpgradeReply::Accept).await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = client(dir.path(), &gateway, TransportSelector::Tcp);
+
+    let task = tokio::spawn(async move { client.connect_once().await });
+    let session = tokio::time::timeout(DEADLINE, gateway.accept_tcp())
+        .await
+        .expect("the gateway must not hang");
+
+    let header = |name: &str| {
+        session
+            .upgrade
+            .headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    };
+
+    let pid = header(TUNNEL_PID_HEADER);
+    assert_eq!(pid, Some(std::process::id().to_string().as_str()));
+
+    let hostname = header(TUNNEL_HOSTNAME_HEADER);
+    match expected_hostname() {
+        Some(expected) => {
+            assert_eq!(hostname, Some(expected.as_str()));
+            assert!(
+                expected
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+                "the hostname must carry safe characters only: {expected}"
+            );
+            assert!(
+                (1..=64).contains(&expected.len()),
+                "the hostname must be between 1 and 64 characters: {expected}"
+            );
+        }
+        None => assert_eq!(hostname, None, "a host without a name reports none"),
+    }
 
     session.tunnel.as_ref().unwrap().bridge_abort.abort();
     tokio::time::timeout(DEADLINE, task)

@@ -68,6 +68,7 @@
 //!   leg and continues forwarding bytes for the still-open
 //!   direction.
 
+use std::fmt::Write as _;
 use std::future::Future;
 use std::io::{Error, ErrorKind};
 
@@ -292,50 +293,178 @@ pub fn decode_connect_reply(line: &[u8]) -> Result<std::result::Result<(), Strin
 // QUIC control-stream authentication
 // ---------------------------------------------------------------------------
 
+/// The tun's authentication line.
+///
+/// The token and the name identify the tun; the version says which
+/// wire format it speaks; the pid and the hostname are the diagnostics
+/// the gateway records, so an operator can tell which process on which
+/// host a session belongs to.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthLine {
+    /// The tun's bearer token.
+    pub token: String,
+    /// The tun's registered name.
+    pub name: String,
+    /// The tunnel protocol version the tun speaks.
+    pub version: u32,
+    /// The tun's process id.
+    pub pid: Option<u32>,
+    /// The host the tun runs on.
+    pub hostname: Option<String>,
+}
+
+impl std::fmt::Debug for AuthLine {
+    /// Redacts the token.
+    ///
+    /// The struct carries the tun's bearer token; the derived `Debug`
+    /// would put the credential into every log line that dumps it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthLine")
+            .field("token", &"<redacted>")
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .field("pid", &self.pid)
+            .field("hostname", &self.hostname)
+            .finish()
+    }
+}
+
+/// Longest hostname the tun reports.
+const MAX_HOSTNAME_LEN: usize = 64;
+
+/// Clean a hostname into the characters the protocol allows.
+///
+/// Only `[A-Za-z0-9._-]` survives, and the result is cut at 64
+/// characters. The set is ASCII, so a character is a byte and the cut
+/// cannot split one. A hostname that is empty after the cleaning has no
+/// value at all.
+///
+/// The rule lives here alone: the tun writes the cleaned value and the
+/// gateway reads it, and two copies of the rule would drift.
+pub fn sanitize_hostname(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(MAX_HOSTNAME_LEN)
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(cleaned)
+}
+
 /// Encode the QUIC control line the tun writes right after the
 /// handshake:
 ///
 /// ```text
-/// AUTH <token> <name> <protocol-version>\r\n
+/// AUTH <token> <name> <protocol-version>[ pid=<pid>][ hostname=<hostname>]\r\n
 /// ```
 ///
 /// QUIC has no upgrade request to carry the token in, so the tun opens
 /// a control stream and authenticates there. The gateway validates the
 /// token against the `tun` table **before** it opens any request stream
 /// on that connection.
-pub fn encode_auth(token: &str, name: &str, version: u32) -> Vec<u8> {
-    format!("AUTH {token} {name} {version}\r\n").into_bytes()
+///
+/// The pid and the hostname are the diagnostics. Both are optional: a
+/// host that cannot name itself still makes a tunnel.
+pub fn encode_auth(line: &AuthLine) -> Vec<u8> {
+    let mut text = format!("AUTH {} {} {}", line.token, line.name, line.version);
+    if let Some(pid) = line.pid {
+        let _ = write!(text, " pid={pid}");
+    }
+    if let Some(hostname) = line.hostname.as_deref().and_then(sanitize_hostname) {
+        let _ = write!(text, " hostname={hostname}");
+    }
+    text.push_str("\r\n");
+    text.into_bytes()
 }
 
-/// Decode an `AUTH <token> <name> <version>` control line.
-pub fn decode_auth(line: &[u8]) -> Result<(String, String, u32)> {
+/// Decode an `AUTH` control line.
+///
+/// The first three fields are the token, the name and the protocol
+/// version, and all three are required. The fields after them are
+/// key-value pairs: `pid` and `hostname` are the diagnostics, and
+/// every other key is ignored.
+///
+/// A diagnostic never refuses a handshake: a `pid` that is not a
+/// number is read as absent, and a hostname is cleaned before it is
+/// returned. A key that appears twice keeps its **first** value.
+pub fn decode_auth(line: &[u8]) -> Result<AuthLine> {
     let text = std::str::from_utf8(line)
         .map_err(|e| TunnelError::Protocol(format!("auth line: utf-8: {e}")))?;
     let text = text.trim_end_matches(['\r', '\n']);
+    let masked = masked_auth_line(text);
     let mut parts = text.split_whitespace();
     if parts.next() != Some("AUTH") {
         return Err(TunnelError::Protocol(format!(
-            "expected an AUTH line, got {text:?}"
+            "expected an AUTH line, got {masked:?}"
         )));
     }
     let token = parts
         .next()
-        .ok_or_else(|| TunnelError::Protocol(format!("AUTH line has no token: {text:?}")))?;
+        .ok_or_else(|| TunnelError::Protocol(format!("AUTH line has no token: {masked:?}")))?;
     let name = parts
         .next()
-        .ok_or_else(|| TunnelError::Protocol(format!("AUTH line has no name: {text:?}")))?;
+        .ok_or_else(|| TunnelError::Protocol(format!("AUTH line has no name: {masked:?}")))?;
     let version = parts
         .next()
         .ok_or_else(|| {
-            TunnelError::Protocol(format!("AUTH line has no protocol version: {text:?}"))
+            TunnelError::Protocol(format!("AUTH line has no protocol version: {masked:?}"))
         })?
         .parse::<u32>()
         .map_err(|e| {
             TunnelError::Protocol(format!(
-                "AUTH line has a bad protocol version: {text:?}: {e}"
+                "AUTH line has a bad protocol version: {masked:?}: {e}"
             ))
         })?;
-    Ok((token.to_string(), name.to_string(), version))
+
+    let mut pid = None;
+    let mut hostname = None;
+    let mut seen_pid = false;
+    let mut seen_hostname = false;
+    for field in parts {
+        let Some((key, value)) = field.split_once('=') else {
+            continue;
+        };
+        match key {
+            "pid" if !seen_pid => {
+                seen_pid = true;
+                pid = value.parse::<u32>().ok();
+            }
+            "hostname" if !seen_hostname => {
+                seen_hostname = true;
+                hostname = sanitize_hostname(value);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(AuthLine {
+        token: token.to_string(),
+        name: name.to_string(),
+        version,
+        pid,
+        hostname,
+    })
+}
+
+/// The AUTH line with its token masked, for an error message.
+///
+/// The line carries the tun's bearer token and an error message ends
+/// up in the operator's log, so the token never appears in one.
+fn masked_auth_line(text: &str) -> String {
+    let mut masked = String::new();
+    for (index, field) in text.split_whitespace().enumerate() {
+        if index > 0 {
+            masked.push(' ');
+        }
+        if index == 1 {
+            masked.push_str("<redacted>");
+        } else {
+            masked.push_str(field);
+        }
+    }
+    masked
 }
 
 /// The message both sides use when the protocol versions disagree.
@@ -395,7 +524,7 @@ pub fn decode_auth_reply(line: &[u8]) -> Result<std::result::Result<u32, String>
 /// The version travels in its own handshake on each transport: as an
 /// extra header of the WebSocket upgrade request (TCP fallback) and in
 /// the `AUTH` control line (QUIC).
-pub const TUNNEL_PROTOCOL_VERSION: u32 = 2;
+pub const TUNNEL_PROTOCOL_VERSION: u32 = 3;
 
 /// Read a single CRLF-terminated line off a byte stream.
 ///
@@ -751,11 +880,212 @@ mod tests {
     /// protocol version.
     #[test]
     fn auth_line_roundtrips() {
-        let bytes = encode_auth("secret-token", "office", TUNNEL_PROTOCOL_VERSION);
-        let (token, name, version) = decode_auth(&bytes).unwrap();
-        assert_eq!(token, "secret-token");
-        assert_eq!(name, "office");
-        assert_eq!(version, TUNNEL_PROTOCOL_VERSION);
+        let bytes = encode_auth(&AuthLine {
+            token: "secret-token".into(),
+            name: "office".into(),
+            version: TUNNEL_PROTOCOL_VERSION,
+            pid: None,
+            hostname: None,
+        });
+        let line = decode_auth(&bytes).unwrap();
+        assert_eq!(line.token, "secret-token");
+        assert_eq!(line.name, "office");
+        assert_eq!(line.version, TUNNEL_PROTOCOL_VERSION);
+        assert_eq!(line.pid, None);
+        assert_eq!(line.hostname, None);
+    }
+
+    /// The diagnostics are optional, and the line reads back as it was
+    /// written — with and without each of them.
+    #[test]
+    fn an_auth_line_roundtrips_with_every_combination_of_diagnostics() {
+        for (pid, hostname) in [
+            (None, None),
+            (Some(4242), None),
+            (None, Some("office.example.com".to_string())),
+            (Some(4242), Some("office.example.com".to_string())),
+        ] {
+            let bytes = encode_auth(&AuthLine {
+                token: "secret-token".into(),
+                name: "office".into(),
+                version: TUNNEL_PROTOCOL_VERSION,
+                pid,
+                hostname: hostname.clone(),
+            });
+            let line = decode_auth(&bytes).unwrap();
+            assert_eq!(line.pid, pid);
+            assert_eq!(line.hostname, hostname);
+        }
+    }
+
+    /// The diagnostics ride behind the positional fields, in any
+    /// order.
+    #[test]
+    fn the_diagnostics_of_an_auth_line_are_read_in_any_order() {
+        let line = decode_auth(b"AUTH secret-token office 3 hostname=office pid=4242\r\n").unwrap();
+        assert_eq!(line.pid, Some(4242));
+        assert_eq!(line.hostname.as_deref(), Some("office"));
+    }
+
+    /// A key the reader does not know is ignored: a later version of
+    /// the tun may report more than this one understands.
+    #[test]
+    fn an_unknown_key_of_an_auth_line_is_ignored() {
+        let line = decode_auth(b"AUTH secret-token office 3 colour=blue pid=4242\r\n").unwrap();
+        assert_eq!(line.pid, Some(4242));
+        assert_eq!(line.hostname, None);
+    }
+
+    /// A field that is not a key-value pair is ignored too.
+    #[test]
+    fn a_field_without_an_equals_sign_is_ignored() {
+        let line = decode_auth(b"AUTH secret-token office 3 nonsense\r\n").unwrap();
+        assert_eq!(line.pid, None);
+        assert_eq!(line.hostname, None);
+    }
+
+    /// A key that appears twice keeps its first value: a peer cannot
+    /// talk a gateway into a second reading of the same field.
+    #[test]
+    fn a_repeated_key_of_an_auth_line_keeps_its_first_value() {
+        let line = decode_auth(b"AUTH secret-token office 3 pid=1 pid=2 hostname=a hostname=b\r\n")
+            .unwrap();
+        assert_eq!(line.pid, Some(1));
+        assert_eq!(line.hostname.as_deref(), Some("a"));
+    }
+
+    /// A pid that is not a number is read as absent: a diagnostic must
+    /// not refuse a handshake.
+    #[test]
+    fn an_unusable_pid_of_an_auth_line_is_read_as_absent() {
+        for value in ["", "abc", "-1", "99999999999"] {
+            let line =
+                decode_auth(format!("AUTH secret-token office 3 pid={value}\r\n").as_bytes())
+                    .unwrap();
+            assert_eq!(line.pid, None, "pid={value:?} must not be read");
+        }
+    }
+
+    /// A hostname longer than the bound is cut, on the way in as well
+    /// as on the way out.
+    #[test]
+    fn a_long_hostname_of_an_auth_line_is_cut() {
+        let long = "a".repeat(100);
+        let line =
+            decode_auth(format!("AUTH secret-token office 3 hostname={long}\r\n").as_bytes())
+                .unwrap();
+        assert_eq!(line.hostname.as_deref().map(str::len), Some(64));
+    }
+
+    /// The hostname is cleaned on the way in as well: what a reader
+    /// gets is safe to record.
+    #[test]
+    fn the_hostname_of_an_auth_line_is_cleaned() {
+        let line = decode_auth(b"AUTH secret-token office 3 hostname=my/host\r\n").unwrap();
+        assert_eq!(line.hostname.as_deref(), Some("myhost"));
+    }
+
+    /// The line is split on whitespace, so a hostname ends at the
+    /// first space. The tun cleans the name before it goes on the
+    /// wire, so a line that reaches a reader never carries one.
+    #[test]
+    fn a_hostname_of_an_auth_line_ends_at_the_first_space() {
+        let line = decode_auth(b"AUTH secret-token office 3 hostname=my host\r\n").unwrap();
+        assert_eq!(line.hostname.as_deref(), Some("my"));
+    }
+
+    /// A line that carries no hostname carries no hostname value: the
+    /// handshake does not depend on the field.
+    #[test]
+    fn an_auth_line_without_a_hostname_carries_none() {
+        let bytes = encode_auth(&AuthLine {
+            token: "secret-token".into(),
+            name: "office".into(),
+            version: TUNNEL_PROTOCOL_VERSION,
+            pid: Some(4242),
+            hostname: None,
+        });
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("hostname="), "{text}");
+        let line = decode_auth(&bytes).unwrap();
+        assert_eq!(line.pid, Some(4242));
+        assert_eq!(line.hostname, None);
+    }
+
+    /// A hostname that was not cleaned on the way in is cleaned on the
+    /// way out: the line only ever carries a safe value.
+    #[test]
+    fn an_auth_line_carries_the_cleaned_hostname() {
+        let bytes = encode_auth(&AuthLine {
+            token: "secret-token".into(),
+            name: "office".into(),
+            version: TUNNEL_PROTOCOL_VERSION,
+            pid: None,
+            hostname: Some("my host\r\nname".into()),
+        });
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains(" hostname=myhostname\r\n"), "{text:?}");
+    }
+
+    /// The `Debug` impl redacts the bearer token — a log line that
+    /// dumps the line must not leak the credential.
+    #[test]
+    fn the_debug_impl_of_an_auth_line_redacts_the_token() {
+        let line = AuthLine {
+            token: "secret-token".into(),
+            name: "office".into(),
+            version: TUNNEL_PROTOCOL_VERSION,
+            pid: Some(4242),
+            hostname: Some("office".into()),
+        };
+        let dumped = format!("{line:?}");
+        assert!(!dumped.contains("secret-token"), "{dumped}");
+        assert!(dumped.contains("<redacted>"), "{dumped}");
+    }
+
+    /// An error that quotes the line must not carry the token: the
+    /// message ends up in the operator's log.
+    #[test]
+    fn an_error_about_an_auth_line_does_not_carry_the_token() {
+        let err = decode_auth(b"NOPE secret-token office 3\r\n").unwrap_err();
+        let message = err.to_string();
+        assert!(!message.contains("secret-token"), "{message}");
+        let err = decode_auth(b"AUTH secret-token office not-a-version\r\n").unwrap_err();
+        let message = err.to_string();
+        assert!(!message.contains("secret-token"), "{message}");
+    }
+
+    /// A hostname keeps only the characters a protocol line and an
+    /// HTTP header allow unescaped.
+    #[test]
+    fn a_hostname_keeps_only_the_safe_characters() {
+        assert_eq!(
+            sanitize_hostname("office-1.example.com"),
+            Some("office-1.example.com".to_string())
+        );
+        assert_eq!(sanitize_hostname("my host"), Some("myhost".to_string()));
+        assert_eq!(
+            sanitize_hostname("bad\r\nname"),
+            Some("badname".to_string())
+        );
+        assert_eq!(sanitize_hostname("tab\tname"), Some("tabname".to_string()));
+        assert_eq!(sanitize_hostname("héllo"), Some("hllo".to_string()));
+        assert_eq!(sanitize_hostname("a=b"), Some("ab".to_string()));
+    }
+
+    /// A hostname longer than the bound is cut.
+    #[test]
+    fn a_long_hostname_is_cut() {
+        let cleaned = sanitize_hostname(&"a".repeat(100)).unwrap();
+        assert_eq!(cleaned.len(), 64);
+    }
+
+    /// A hostname with nothing sanitary in it has no value at all.
+    #[test]
+    fn a_hostname_with_nothing_sanitary_is_none() {
+        assert_eq!(sanitize_hostname(""), None);
+        assert_eq!(sanitize_hostname("!!!"), None);
+        assert_eq!(sanitize_hostname(" \r\n\t"), None);
     }
 
     /// An `AUTH` line without a protocol version is refused: the

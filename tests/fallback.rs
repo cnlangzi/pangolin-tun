@@ -293,7 +293,7 @@ async fn a_refused_session_does_not_fall_back() {
     let session = tokio::time::timeout(DEADLINE, gateway.accept_quic())
         .await
         .expect("the gateway must not hang");
-    assert_eq!(session.auth.0, TOKEN);
+    assert_eq!(session.auth.token, TOKEN);
 
     let outcome = tokio::time::timeout(DEADLINE, task)
         .await

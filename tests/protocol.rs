@@ -4,9 +4,9 @@
 //! implementer in another language builds against.
 
 use pangolin_tun::{
-    TUNNEL_PROTOCOL_VERSION, decode_auth, decode_auth_reply, decode_connect, decode_connect_reply,
-    encode_auth, encode_auth_reply, encode_connect, encode_connect_reply,
-    protocol_version_mismatch,
+    AuthLine, TUNNEL_PROTOCOL_VERSION, decode_auth, decode_auth_reply, decode_connect,
+    decode_connect_reply, encode_auth, encode_auth_reply, encode_connect, encode_connect_reply,
+    protocol_version_mismatch, sanitize_hostname,
 };
 
 /// The CONNECT instruction is one line, so the client can read it
@@ -38,11 +38,64 @@ fn the_connect_reply_roundtrips() {
 /// protocol version.
 #[test]
 fn the_auth_line_roundtrips() {
-    let bytes = encode_auth("secret-token", "office", TUNNEL_PROTOCOL_VERSION);
-    let (token, name, version) = decode_auth(&bytes).unwrap();
-    assert_eq!(token, "secret-token");
-    assert_eq!(name, "office");
-    assert_eq!(version, TUNNEL_PROTOCOL_VERSION);
+    let bytes = encode_auth(&AuthLine {
+        token: "secret-token".into(),
+        name: "office".into(),
+        version: TUNNEL_PROTOCOL_VERSION,
+        pid: None,
+        hostname: None,
+    });
+    let line = decode_auth(&bytes).unwrap();
+    assert_eq!(line.token, "secret-token");
+    assert_eq!(line.name, "office");
+    assert_eq!(line.version, TUNNEL_PROTOCOL_VERSION);
+    assert_eq!(line.pid, None);
+    assert_eq!(line.hostname, None);
+}
+
+/// The AUTH line carries the tun's diagnostics: the process id and the
+/// host the tun runs on.
+#[test]
+fn the_auth_line_carries_the_diagnostics() {
+    let bytes = encode_auth(&AuthLine {
+        token: "secret-token".into(),
+        name: "office".into(),
+        version: TUNNEL_PROTOCOL_VERSION,
+        pid: Some(4242),
+        hostname: Some("office.example.com".into()),
+    });
+    let line = decode_auth(&bytes).unwrap();
+    assert_eq!(line.pid, Some(4242));
+    assert_eq!(line.hostname.as_deref(), Some("office.example.com"));
+}
+
+/// The diagnostics are optional: a line without them reads back
+/// without them.
+#[test]
+fn the_auth_line_carries_no_diagnostics_when_there_are_none() {
+    let bytes = encode_auth(&AuthLine {
+        token: "secret-token".into(),
+        name: "office".into(),
+        version: TUNNEL_PROTOCOL_VERSION,
+        pid: None,
+        hostname: None,
+    });
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(!text.contains("pid="), "{text}");
+    assert!(!text.contains("hostname="), "{text}");
+}
+
+/// A hostname keeps only the characters the protocol allows, and is
+/// cut at 64 characters.
+#[test]
+fn a_hostname_is_cleaned() {
+    assert_eq!(
+        sanitize_hostname("office-1.example.com"),
+        Some("office-1.example.com".to_string())
+    );
+    assert_eq!(sanitize_hostname("my host"), Some("myhost".to_string()));
+    assert_eq!(sanitize_hostname(""), None);
+    assert_eq!(sanitize_hostname(&"a".repeat(100)).unwrap().len(), 64);
 }
 
 /// The gateway's answer carries the protocol version, so a client can

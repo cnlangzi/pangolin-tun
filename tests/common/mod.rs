@@ -17,12 +17,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use pangolin_tun::{
-    QuicCert, QuicServerTransport, Result, SessionOutcome, TUNNEL_PROTOCOL_VERSION, TransportKind,
-    TransportSelector, TunSettings, TunnelClient, TunnelRole, TunnelStream, TunnelTransport,
-    WsRole, WsUpgradeRequest, YamuxTunnel, bind_endpoint, decode_auth, encode_auth_reply,
-    encode_connect, install_crypto_provider, read_crlf_line, read_ws_upgrade_request,
-    transport_config, tunnel_over_websocket, wrap_websocket, write_http_error,
-    write_ws_accept_response,
+    AuthLine, QuicCert, QuicServerTransport, Result, SessionOutcome, TUNNEL_PROTOCOL_VERSION,
+    TransportKind, TransportSelector, TunSettings, TunnelClient, TunnelRole, TunnelStream,
+    TunnelTransport, WsRole, WsUpgradeRequest, YamuxTunnel, bind_endpoint, decode_auth,
+    encode_auth_reply, encode_connect, install_crypto_provider, read_crlf_line,
+    read_ws_upgrade_request, transport_config, tunnel_over_websocket, wrap_websocket,
+    write_http_error, write_ws_accept_response,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -84,8 +84,9 @@ pub enum UpgradeReply {
 
 /// A QUIC session the gateway accepted.
 pub struct QuicSession {
-    /// The tun's AUTH line: token, name and protocol version.
-    pub auth: (String, String, u32),
+    /// The tun's AUTH line: token, name, protocol version and the
+    /// diagnostics the tun reported.
+    pub auth: AuthLine,
     /// The transport the session runs on.
     pub transport: Arc<dyn TunnelTransport>,
     /// The QUIC connection, so a test can close the session the way a

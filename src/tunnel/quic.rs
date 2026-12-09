@@ -20,9 +20,10 @@
 //!
 //! QUIC has no upgrade request to carry the tun's token in, so the tun
 //! opens a **control stream** right after the handshake and writes
-//! `AUTH <token> <name> <protocol-version>`. The gateway validates
-//! the token against the `tun` table before it opens any request
-//! stream on that connection.
+//! `AUTH <token> <name> <protocol-version>`, followed by the optional
+//! `pid=` and `hostname=` diagnostics. The gateway validates the token
+//! against the `tun` table before it opens any request stream on that
+//! connection.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
