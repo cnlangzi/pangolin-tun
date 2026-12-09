@@ -112,7 +112,20 @@ pub use tunnel::{
     serve_tunnel_stream,
 };
 
-/// Install the rustls ring crypto provider.
+/// The crypto provider the tunnel uses.
+///
+/// rustls deprecated its ring provider because it carries no
+/// post-quantum algorithms. The tunnel does not need them: it carries
+/// an operator's traffic to their own backend, and the fallback
+/// transport is unencrypted unless the operator puts TLS in front of
+/// the gateway. The deprecation is acknowledged once, here, rather
+/// than at every call site.
+#[allow(deprecated)]
+pub(crate) fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// Install the rustls crypto provider.
 ///
 /// The crate needs a crypto provider for its QUIC transport, and the
 /// call is **idempotent**: a second install is a no-op, so a caller
@@ -122,7 +135,7 @@ pub use tunnel::{
 /// a caller never has to. This function is public for the caller that
 /// wants it in place before anything else runs.
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crypto_provider().install_default();
 }
 
 #[cfg(test)]

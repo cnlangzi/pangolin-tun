@@ -570,7 +570,9 @@ fn bind_foreign_endpoint(addr: SocketAddr, cert: &QuicCert) -> Result<quinn::End
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
         rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_der.clone()),
     );
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .expect("the crypto provider is installed")
+        .clone();
     let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| pangolin_tun::Error::Invalid(format!("tls protocol versions: {e}")))?

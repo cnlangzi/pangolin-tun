@@ -212,7 +212,7 @@ impl PinStore {
 
 /// The signature schemes this build supports.
 fn supported_schemes() -> rustls::crypto::WebPkiSupportedAlgorithms {
-    rustls::crypto::ring::default_provider().signature_verification_algorithms
+    crate::crypto_provider().signature_verification_algorithms
 }
 
 /// The message the tun shows when a certificate is not pinned.
@@ -340,7 +340,7 @@ impl ServerCertVerifier for PinningVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

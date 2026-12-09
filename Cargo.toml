@@ -36,6 +36,9 @@ quinn = { version = "0.11", default-features = false, features = [
 rand = "0.8"
 # The gateway's self-signed certificate for its QUIC endpoint.
 rcgen = "0.14"
+# The crypto provider. rustls deprecated its ring provider over the
+# missing post-quantum algorithms, which this tunnel does not need; the
+# deprecation is acknowledged in `crypto_provider` (src/lib.rs).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 sha1 = "0.10"
 sha2 = "0.10"
