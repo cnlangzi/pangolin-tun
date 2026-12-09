@@ -17,12 +17,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use pangolin_tun::{
-    QuicCert, QuicServerTransport, Result, SessionOutcome, TUNNEL_PROTOCOL_VERSION, TransportKind,
-    TransportSelector, TunSettings, TunnelClient, TunnelRole, TunnelStream, TunnelTransport,
-    WsRole, WsUpgradeRequest, YamuxTunnel, bind_endpoint, decode_auth, encode_auth_reply,
-    encode_connect, install_crypto_provider, read_crlf_line, read_ws_upgrade_request,
-    transport_config, tunnel_over_websocket, wrap_websocket, write_http_error,
-    write_ws_accept_response,
+    AuthLine, QuicCert, QuicServerTransport, Result, SessionOutcome, TUNNEL_PROTOCOL_VERSION,
+    TransportKind, TransportSelector, TunSettings, TunnelClient, TunnelRole, TunnelStream,
+    TunnelTransport, WsRole, WsUpgradeRequest, YamuxTunnel, bind_endpoint, decode_auth,
+    encode_auth_reply, encode_connect, install_crypto_provider, read_crlf_line,
+    read_ws_upgrade_request, transport_config, tunnel_over_websocket, wrap_websocket,
+    write_http_error, write_ws_accept_response,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -84,8 +84,9 @@ pub enum UpgradeReply {
 
 /// A QUIC session the gateway accepted.
 pub struct QuicSession {
-    /// The tun's AUTH line: token, name and protocol version.
-    pub auth: (String, String, u32),
+    /// The tun's AUTH line: token, name, protocol version and the
+    /// diagnostics the tun reported.
+    pub auth: AuthLine,
     /// The transport the session runs on.
     pub transport: Arc<dyn TunnelTransport>,
     /// The QUIC connection, so a test can close the session the way a
@@ -569,7 +570,9 @@ fn bind_foreign_endpoint(addr: SocketAddr, cert: &QuicCert) -> Result<quinn::End
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
         rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_der.clone()),
     );
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .expect("the crypto provider is installed")
+        .clone();
     let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| pangolin_tun::Error::Invalid(format!("tls protocol versions: {e}")))?

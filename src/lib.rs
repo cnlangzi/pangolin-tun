@@ -30,10 +30,11 @@
 //! * **QUIC** — the primary transport. One connection per client, one
 //!   bidirectional stream per request, encrypted by default. The
 //!   client authenticates on a control stream right after the
-//!   handshake: `AUTH <token> <name> <protocol-version>`.
+//!   handshake: `AUTH <token> <name> <protocol-version>`, followed by
+//!   the optional `pid=` and `hostname=` diagnostics.
 //! * **WebSocket over TCP** — the fallback for networks where UDP is
-//!   blocked. The token and the protocol version ride in the
-//!   WebSocket upgrade request.
+//!   blocked. The token, the protocol version and the diagnostics ride
+//!   in the WebSocket upgrade request.
 //!
 //! See `docs/protocol.md`, `docs/transports.md` and `docs/trust.md`
 //! for the details an implementer in another language needs.
@@ -98,19 +99,33 @@ pub use tunnel::quic::{
     certificate_dir, fingerprint, transport_config,
 };
 pub use tunnel::ws::{
-    TUNNEL_VERSION_HEADER, WsRole, WsUpgradeRequest, YamuxStream, YamuxTunnel, bearer_token,
-    build_ws_upgrade_request, compute_ws_accept, generate_ws_key, read_ws_accept_response,
-    read_ws_upgrade_request, tunnel_over_websocket, wrap_websocket, write_http_error,
-    write_ws_accept_response,
+    TUNNEL_HOSTNAME_HEADER, TUNNEL_PID_HEADER, TUNNEL_VERSION_HEADER, WsRole, WsUpgradeRequest,
+    YamuxStream, YamuxTunnel, bearer_token, build_ws_upgrade_request, compute_ws_accept,
+    generate_ws_key, read_ws_accept_response, read_ws_upgrade_request, tunnel_over_websocket,
+    wrap_websocket, write_http_error, write_ws_accept_response,
 };
 pub use tunnel::{
-    TUNNEL_PROTOCOL_VERSION, TransportKind, TunnelByteStream, TunnelRole, TunnelStream,
+    AuthLine, TUNNEL_PROTOCOL_VERSION, TransportKind, TunnelByteStream, TunnelRole, TunnelStream,
     TunnelTransport, decode_auth, decode_auth_reply, decode_connect, decode_connect_reply,
     encode_auth, encode_auth_reply, encode_connect, encode_connect_reply,
-    protocol_version_mismatch, read_crlf_line, relay_bidirectional, serve_tunnel_stream,
+    protocol_version_mismatch, read_crlf_line, relay_bidirectional, sanitize_hostname,
+    serve_tunnel_stream,
 };
 
-/// Install the rustls ring crypto provider.
+/// The crypto provider the tunnel uses.
+///
+/// rustls deprecated its ring provider because it carries no
+/// post-quantum algorithms. The tunnel does not need them: it carries
+/// an operator's traffic to their own backend, and the fallback
+/// transport is unencrypted unless the operator puts TLS in front of
+/// the gateway. The deprecation is acknowledged once, here, rather
+/// than at every call site.
+#[allow(deprecated)]
+pub(crate) fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// Install the rustls crypto provider.
 ///
 /// The crate needs a crypto provider for its QUIC transport, and the
 /// call is **idempotent**: a second install is a no-op, so a caller
@@ -120,7 +135,7 @@ pub use tunnel::{
 /// a caller never has to. This function is public for the caller that
 /// wants it in place before anything else runs.
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crypto_provider().install_default();
 }
 
 #[cfg(test)]

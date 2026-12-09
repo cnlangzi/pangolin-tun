@@ -1,6 +1,6 @@
 [package]
 name = "pangolin-tun"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
@@ -19,6 +19,10 @@ base64 = "0.23"
 # server-side upgrade helpers nor hyper.
 fastwebsockets = "0.10"
 futures-util = "0.3"
+# The tun's host name, for the diagnostics it reports in its
+# handshake. The crate forbids unsafe code, so the name cannot be read
+# from the platform API directly.
+gethostname = "1.1"
 log = "0.4"
 parking_lot = "0.12"
 # The tunnel's primary transport. `platform-verifier` is off: the tun
@@ -32,6 +36,9 @@ quinn = { version = "0.11", default-features = false, features = [
 rand = "0.8"
 # The gateway's self-signed certificate for its QUIC endpoint.
 rcgen = "0.14"
+# The crypto provider. rustls deprecated its ring provider over the
+# missing post-quantum algorithms, which this tunnel does not need; the
+# deprecation is acknowledged in `crypto_provider` (src/lib.rs).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 sha1 = "0.10"
 sha2 = "0.10"

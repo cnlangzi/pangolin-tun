@@ -238,7 +238,9 @@ fn client_endpoint(source: SocketAddr, pins: &PinStore) -> quinn::Endpoint {
     pangolin_tun::install_crypto_provider();
     let state = Arc::new(PinState::default());
     let verifier = PinningVerifier::new(pins.pins(), state.clone(), pins.path().to_path_buf());
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .expect("the crypto provider is installed")
+        .clone();
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

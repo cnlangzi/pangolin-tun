@@ -54,12 +54,13 @@ use crate::settings::{TransportSelector, TunSettings};
 use crate::tunnel::pin::PinStore;
 use crate::tunnel::quic::{QuicClientTransport, QuicConnectError, QuicHandshake};
 use crate::tunnel::ws::{
-    TUNNEL_VERSION_HEADER, WsRole, build_ws_upgrade_request, read_ws_accept_response,
-    tunnel_over_websocket,
+    TUNNEL_HOSTNAME_HEADER, TUNNEL_PID_HEADER, TUNNEL_VERSION_HEADER, WsRole,
+    build_ws_upgrade_request, read_ws_accept_response, tunnel_over_websocket,
 };
 use crate::tunnel::{
-    TUNNEL_PROTOCOL_VERSION, TransportKind, TunnelRole, TunnelTransport, decode_auth_reply,
-    encode_auth, protocol_version_mismatch, read_crlf_line, serve_tunnel_stream,
+    AuthLine, TUNNEL_PROTOCOL_VERSION, TransportKind, TunnelRole, TunnelTransport,
+    decode_auth_reply, encode_auth, protocol_version_mismatch, read_crlf_line, sanitize_hostname,
+    serve_tunnel_stream,
 };
 
 /// How long the client waits for the QUIC handshake before it gives up
@@ -120,6 +121,41 @@ pub enum SessionOutcome {
         /// Why the session could not be established.
         error: TunnelError,
     },
+}
+
+/// The diagnostics the tun reports in its handshake.
+///
+/// The gateway records them, so an operator can tell which process on
+/// which host a session belongs to — several tuns on one machine are
+/// otherwise indistinguishable.
+struct SessionMetadata {
+    /// The tun's process id.
+    pid: u32,
+    /// The host the tun runs on, when it could be named.
+    hostname: Option<String>,
+}
+
+impl SessionMetadata {
+    /// Collect the metadata of one session.
+    ///
+    /// The hostname is optional: a host that cannot name itself still
+    /// makes a tunnel, so the handshake carries the pid alone.
+    fn collect() -> Self {
+        Self {
+            pid: std::process::id(),
+            hostname: hostname(),
+        }
+    }
+}
+
+/// The host the tun runs on, when it could be named.
+///
+/// Reading the name can fail, and the platform call panics when it
+/// does on Windows. A diagnostic must never take the handshake down
+/// with it, so the panic is caught and the name is left out.
+fn hostname() -> Option<String> {
+    let name = std::panic::catch_unwind(gethostname::gethostname).ok()?;
+    sanitize_hostname(&name.to_string_lossy())
 }
 
 /// The tunnel client: it dials the gateway, serves the streams the
@@ -223,8 +259,13 @@ impl TunnelClient {
             }
         };
 
+        // The metadata is collected once per session and shared by
+        // both transports, so a fallback reports the same process and
+        // host as the QUIC attempt it replaces.
+        let metadata = SessionMetadata::collect();
+
         let transport = match self.settings.transport {
-            TransportSelector::Tcp => match self.connect_tcp(&host, port).await {
+            TransportSelector::Tcp => match self.connect_tcp(&host, port, &metadata).await {
                 Ok(transport) => transport,
                 Err(error) => {
                     return SessionOutcome::NotConnected {
@@ -233,7 +274,7 @@ impl TunnelClient {
                     };
                 }
             },
-            TransportSelector::Quic => match self.connect_quic(&host, port).await {
+            TransportSelector::Quic => match self.connect_quic(&host, port, &metadata).await {
                 Ok(transport) => transport,
                 Err(error) => {
                     return SessionOutcome::NotConnected {
@@ -248,7 +289,7 @@ impl TunnelClient {
                         "tun {}: skipping the QUIC probe (the last attempt failed less than {}s ago)",
                         self.settings.name, QUIC_PROBE_SKIP_SECS
                     );
-                    match self.connect_tcp(&host, port).await {
+                    match self.connect_tcp(&host, port, &metadata).await {
                         Ok(transport) => transport,
                         Err(error) => {
                             return SessionOutcome::NotConnected {
@@ -258,7 +299,7 @@ impl TunnelClient {
                         }
                     }
                 } else {
-                    match self.connect_quic(&host, port).await {
+                    match self.connect_quic(&host, port, &metadata).await {
                         Ok(transport) => transport,
                         Err(e) if quic_failure_falls_back(&e) => {
                             // The gateway could not be reached — the
@@ -270,7 +311,7 @@ impl TunnelClient {
                                 self.settings.name
                             );
                             self.record_quic_failure();
-                            match self.connect_tcp(&host, port).await {
+                            match self.connect_tcp(&host, port, &metadata).await {
                                 Ok(transport) => transport,
                                 Err(error) => {
                                     return SessionOutcome::NotConnected {
@@ -338,6 +379,7 @@ impl TunnelClient {
         &self,
         host: &str,
         port: u16,
+        metadata: &SessionMetadata,
     ) -> std::result::Result<Arc<dyn TunnelTransport>, QuicConnectError> {
         let addrs = resolve_server(host, port)
             .await
@@ -379,11 +421,13 @@ impl TunnelClient {
             .await
             .map_err(|e| QuicConnectError::Refused(format!("open the QUIC control stream: {e}")))?;
         control
-            .write_all(&encode_auth(
-                &self.settings.token,
-                &self.settings.name,
-                TUNNEL_PROTOCOL_VERSION,
-            ))
+            .write_all(&encode_auth(&AuthLine {
+                token: self.settings.token.clone(),
+                name: self.settings.name.clone(),
+                version: TUNNEL_PROTOCOL_VERSION,
+                pid: Some(metadata.pid),
+                hostname: metadata.hostname.clone(),
+            }))
             .await
             .map_err(|e| QuicConnectError::Refused(format!("write the AUTH line: {e}")))?;
         control
@@ -466,19 +510,21 @@ impl TunnelClient {
     }
 
     /// Connect over the WebSocket/TCP fallback transport.
-    async fn connect_tcp(&self, host: &str, port: u16) -> Result<Arc<dyn TunnelTransport>> {
+    async fn connect_tcp(
+        &self,
+        host: &str,
+        port: u16,
+        metadata: &SessionMetadata,
+    ) -> Result<Arc<dyn TunnelTransport>> {
         let tcp = TcpStream::connect((host, port)).await.map_err(|e| {
             TunnelError::Unreachable(format!("tcp connect to {}: {e}", self.settings.server))
         })?;
         let (mut tcp_read, mut tcp_write) = tcp.into_split();
         let path = format!("/tunnel?name={}", self.settings.name);
         let host_header = &self.settings.server;
-        // The protocol version rides in the upgrade request — it is
-        // the only handshake the TCP fallback has.
-        let extra_headers = vec![(
-            TUNNEL_VERSION_HEADER.to_string(),
-            TUNNEL_PROTOCOL_VERSION.to_string(),
-        )];
+        // The protocol version and the diagnostics ride in the upgrade
+        // request — it is the only handshake the TCP fallback has.
+        let extra_headers = upgrade_headers(metadata);
         let (req_bytes, key) =
             build_ws_upgrade_request(&path, host_header, &self.settings.token, &extra_headers);
         tcp_write
@@ -548,6 +594,25 @@ impl TunnelClient {
             );
         }
     }
+}
+
+/// The headers the tun's upgrade request carries besides the built-in
+/// ones: the protocol version and the session's diagnostics.
+///
+/// The hostname header is left out when the host could not be named —
+/// the handshake does not depend on it.
+fn upgrade_headers(metadata: &SessionMetadata) -> Vec<(String, String)> {
+    let mut headers = vec![
+        (
+            TUNNEL_VERSION_HEADER.to_string(),
+            TUNNEL_PROTOCOL_VERSION.to_string(),
+        ),
+        (TUNNEL_PID_HEADER.to_string(), metadata.pid.to_string()),
+    ];
+    if let Some(hostname) = &metadata.hostname {
+        headers.push((TUNNEL_HOSTNAME_HEADER.to_string(), hostname.clone()));
+    }
+    headers
 }
 
 /// The current time as a Unix timestamp in seconds.
@@ -945,6 +1010,55 @@ mod tests {
         assert!(
             !client.quic_recently_failed(),
             "the client must probe QUIC again after the skip window"
+        );
+    }
+
+    /// The upgrade request carries the pid even when the host could
+    /// not be named: the handshake must not depend on the hostname.
+    #[test]
+    fn the_upgrade_request_carries_the_pid_without_a_hostname() {
+        let metadata = SessionMetadata {
+            pid: 4242,
+            hostname: None,
+        };
+        let headers = upgrade_headers(&metadata);
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| name == TUNNEL_PID_HEADER && value == "4242"),
+            "the pid must be reported: {headers:?}"
+        );
+        assert!(
+            !headers
+                .iter()
+                .any(|(name, _)| name == TUNNEL_HOSTNAME_HEADER),
+            "a host without a name must not report one: {headers:?}"
+        );
+        let (bytes, _) =
+            build_ws_upgrade_request("/tunnel?name=office", "gw:8080", "tok", &headers);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            text.contains(&format!("{TUNNEL_PID_HEADER}: 4242\r\n")),
+            "{text}"
+        );
+        assert!(!text.contains(TUNNEL_HOSTNAME_HEADER), "{text}");
+    }
+
+    /// The upgrade request carries the hostname when the host could be
+    /// named.
+    #[test]
+    fn the_upgrade_request_carries_the_hostname() {
+        let metadata = SessionMetadata {
+            pid: 4242,
+            hostname: Some("office.example.com".to_string()),
+        };
+        let headers = upgrade_headers(&metadata);
+        let (bytes, _) =
+            build_ws_upgrade_request("/tunnel?name=office", "gw:8080", "tok", &headers);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            text.contains(&format!("{TUNNEL_HOSTNAME_HEADER}: office.example.com\r\n")),
+            "{text}"
         );
     }
 }

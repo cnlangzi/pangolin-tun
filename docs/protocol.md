@@ -84,13 +84,24 @@ request stream on it. Over QUIC it writes the line on a **control stream** —
 a stream it opens itself, immediately after the handshake:
 
 ```text
-AUTH <token> <name> <protocol-version>\r\n
+AUTH <token> <name> <protocol-version>[ pid=<pid>][ hostname=<hostname>]\r\n
 ```
 
 - `<token>` is the bearer token the gateway validates against its `tun`
   table.
 - `<name>` is the client's registered name.
-- `<protocol-version>` is a decimal number, currently `2`.
+- `<protocol-version>` is a decimal number, currently `3`.
+- `pid=<pid>` is the client's process id.
+- `hostname=<hostname>` is the host the client runs on.
+
+The two diagnostics are **optional** and their order does not matter. A key
+the reader does not know is ignored, and a key that appears twice keeps its
+**first** value. A `pid` that is not a number is read as absent, and a
+hostname is cleaned before it is used: only `[A-Za-z0-9._-]` survives, cut
+at 64 characters. A diagnostic never refuses a handshake.
+
+A hostname is left out entirely when the host cannot name itself — the line
+carries the pid alone.
 
 The gateway answers on the same stream:
 
@@ -108,13 +119,13 @@ The gateway's answer carries **its** protocol version, so the client can
 refuse a gateway that speaks a different one even when the client's own line
 was accepted.
 
-Over the WebSocket/TCP transport there is no control stream: the token and
-the protocol version ride in the upgrade request. See
+Over the WebSocket/TCP transport there is no control stream: the token, the
+protocol version and the diagnostics ride in the upgrade request. See
 [transports.md](transports.md).
 
 ## The protocol version
 
-`TUNNEL_PROTOCOL_VERSION` is `2`. It travels in its own handshake on each
+`TUNNEL_PROTOCOL_VERSION` is `3`. It travels in its own handshake on each
 transport:
 
 - as the `X-Pangolin-Tunnel-Version` header of the WebSocket upgrade request,
@@ -124,7 +135,7 @@ An end that sees a different number refuses the connection with a message
 naming **both** versions, so the operator can tell which side is behind:
 
 ```text
-tunnel protocol version mismatch: this side speaks v2, the peer speaks v1 - upgrade the tun and the gateway together
+tunnel protocol version mismatch: this side speaks v3, the peer speaks v1 - upgrade the tun and the gateway together
 ```
 
 ## Bounds

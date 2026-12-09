@@ -606,6 +606,20 @@ impl std::fmt::Debug for WsUpgradeRequest {
 /// refuses the upgrade rather than speaking two protocols at once.
 pub const TUNNEL_VERSION_HEADER: &str = "X-Pangolin-Tunnel-Version";
 
+/// The header the WebSocket/TCP transport carries the tun's process id
+/// in.
+///
+/// The upgrade request is the only handshake the fallback transport
+/// has, so the diagnostics ride along in it.
+pub const TUNNEL_PID_HEADER: &str = "X-Pangolin-Tunnel-Pid";
+
+/// The header the WebSocket/TCP transport carries the tun's host name
+/// in.
+///
+/// The header is absent when the host could not name itself: the
+/// handshake does not depend on it.
+pub const TUNNEL_HOSTNAME_HEADER: &str = "X-Pangolin-Tunnel-Hostname";
+
 /// Read a single WebSocket upgrade request off an arbitrary
 /// `AsyncRead` stream.
 pub async fn read_ws_upgrade_request<R>(r: &mut R) -> Result<WsUpgradeRequest>
@@ -848,6 +862,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::tunnel::TUNNEL_PROTOCOL_VERSION;
 
     /// Two tunnels connected to each other over a WebSocket.
     fn tunnel_pair() -> (YamuxTunnel, YamuxTunnel) {
@@ -938,17 +953,15 @@ mod tests {
     #[tokio::test]
     async fn the_upgrade_request_is_parsed() {
         let (mut client, mut server) = tokio::io::duplex(1024);
-        server
-            .write_all(
-                b"GET /tunnel?name=office HTTP/1.1\r\n\
-                  Host: gateway.example:8080\r\n\
-                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-                  Authorization: Bearer secret-token\r\n\
-                  X-Pangolin-Tunnel-Version: 2\r\n\
-                  \r\n",
-            )
-            .await
-            .unwrap();
+        let head = format!(
+            "GET /tunnel?name=office HTTP/1.1\r\n\
+             Host: gateway.example:8080\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Authorization: Bearer secret-token\r\n\
+             {TUNNEL_VERSION_HEADER}: {TUNNEL_PROTOCOL_VERSION}\r\n\
+             \r\n"
+        );
+        server.write_all(head.as_bytes()).await.unwrap();
         let request = read_ws_upgrade_request(&mut client).await.unwrap();
         assert_eq!(request.method, "GET");
         assert_eq!(request.target, "/tunnel?name=office");
@@ -965,7 +978,8 @@ mod tests {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(TUNNEL_VERSION_HEADER))
             .map(|(_, v)| v.as_str());
-        assert_eq!(version, Some("2"));
+        let expected = TUNNEL_PROTOCOL_VERSION.to_string();
+        assert_eq!(version, Some(expected.as_str()));
     }
 
     /// The `Debug` impl redacts the bearer token — a log line that
@@ -1012,11 +1026,19 @@ mod tests {
     /// header — the only handshake the fallback transport has.
     #[test]
     fn the_upgrade_request_carries_the_protocol_version() {
-        let extra = vec![(TUNNEL_VERSION_HEADER.to_string(), "2".to_string())];
+        let extra = vec![(
+            TUNNEL_VERSION_HEADER.to_string(),
+            TUNNEL_PROTOCOL_VERSION.to_string(),
+        )];
         let (bytes, key) =
             build_ws_upgrade_request("/tunnel?name=office", "gw:8080", "tok", &extra);
         let text = String::from_utf8(bytes).unwrap();
-        assert!(text.contains("X-Pangolin-Tunnel-Version: 2\r\n"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "{TUNNEL_VERSION_HEADER}: {TUNNEL_PROTOCOL_VERSION}\r\n"
+            )),
+            "{text}"
+        );
         assert!(text.contains("Authorization: Bearer tok\r\n"), "{text}");
         assert!(
             text.contains(&format!("Sec-WebSocket-Key: {key}\r\n")),

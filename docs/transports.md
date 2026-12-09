@@ -11,6 +11,7 @@ and the way the client authenticates, differ.
 | Streams | one QUIC bidirectional stream per request | one yamux stream per request |
 | Authentication | `AUTH` line on a control stream | `Authorization: Bearer` header |
 | Protocol version | in the `AUTH` line | in the `X-Pangolin-Tunnel-Version` header |
+| Diagnostics | `pid=` and `hostname=` in the `AUTH` line | the `X-Pangolin-Tunnel-Pid` and `X-Pangolin-Tunnel-Hostname` headers |
 
 ## QUIC
 
@@ -24,8 +25,9 @@ no longer cross the network in cleartext.
   a host that is not a tunnel gateway refuses the handshake instead of
   misreading the bytes.
 - The client opens a **control stream** right after the handshake and writes
-  `AUTH <token> <name> <protocol-version>` on it. The gateway validates the
-  token before it opens any request stream on that connection.
+  `AUTH <token> <name> <protocol-version>` on it, followed by the optional
+  `pid=` and `hostname=` diagnostics. The gateway validates the token before
+  it opens any request stream on that connection.
 - The client waits **5 seconds** for the handshake to complete. A network
   that silently drops UDP never produces an error — the timeout is what
   saves the connection.
@@ -49,9 +51,15 @@ Connection: Upgrade\r\n
 Sec-WebSocket-Key: <16 random bytes, base64>\r\n
 Sec-WebSocket-Version: 13\r\n
 Authorization: Bearer <token>\r\n
-X-Pangolin-Tunnel-Version: 2\r\n
+X-Pangolin-Tunnel-Version: 3\r\n
+X-Pangolin-Tunnel-Pid: <pid>\r\n
+X-Pangolin-Tunnel-Hostname: <hostname>\r\n
 \r\n
 ```
+
+The last two headers are the diagnostics the gateway records: the client's
+process id and the host it runs on. The hostname header is absent when the
+host cannot name itself — the handshake does not depend on it.
 
 The gateway answers with `101 Switching Protocols` and a matching
 `Sec-WebSocket-Accept`, or with an HTTP error — a wrong token and a protocol

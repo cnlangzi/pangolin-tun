@@ -8,6 +8,7 @@
 
 use pangolin_tun::{
     // The client's own surface.
+    AuthLine,
     Error,
     PinState,
     // The pin store.
@@ -24,6 +25,8 @@ use pangolin_tun::{
     Result,
     SessionOutcome,
     TUNNEL_ALPN,
+    TUNNEL_HOSTNAME_HEADER,
+    TUNNEL_PID_HEADER,
     TUNNEL_PROTOCOL_VERSION,
     TUNNEL_VERSION_HEADER,
     // The transport abstraction.
@@ -72,6 +75,8 @@ use pangolin_tun::{
     read_ws_upgrade_request,
     // The relay and the client's dialer seam.
     relay_bidirectional,
+    // The hostname cleaning rule.
+    sanitize_hostname,
     serve_tunnel_stream,
     transport_config,
     tunnel_over_websocket,

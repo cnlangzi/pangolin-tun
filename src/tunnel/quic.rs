@@ -20,9 +20,10 @@
 //!
 //! QUIC has no upgrade request to carry the tun's token in, so the tun
 //! opens a **control stream** right after the handshake and writes
-//! `AUTH <token> <name> <protocol-version>`. The gateway validates
-//! the token against the `tun` table before it opens any request
-//! stream on that connection.
+//! `AUTH <token> <name> <protocol-version>`, followed by the optional
+//! `pid=` and `hostname=` diagnostics. The gateway validates the token
+//! against the `tun` table before it opens any request stream on that
+//! connection.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -445,7 +446,7 @@ impl QuicClientTransport {
         // The certificate is self-signed by design and the tunnel has
         // no public hostname, so the verifier replaces rustls' chain
         // and hostname checks with the fingerprint pin.
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::crypto_provider());
         let mut tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| QuicConnectError::Untrusted(format!("tls protocol versions: {e}")))?
@@ -609,7 +610,7 @@ fn server_config(cert: &QuicCert) -> Result<quinn::ServerConfig> {
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
         rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_der.clone()),
     );
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::crypto_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| TunnelError::Invalid(format!("tls protocol versions: {e}")))?
