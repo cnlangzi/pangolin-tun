@@ -103,9 +103,17 @@ const UPGRADE_REPLY_TIMEOUT_SECS: u64 = 10;
 /// A tun resolves the same backend host once per request, and every
 /// one of those lookups costs the resolver's round trip. The window
 /// is short enough that a backend that moved is picked up soon, and
-/// long enough that a burst of requests to one backend costs a single
-/// lookup.
+/// long enough that the requests that follow the first one reuse its
+/// addresses.
 const BACKEND_DNS_TTL: Duration = Duration::from_secs(30);
+
+/// How many backend hosts the cache holds.
+///
+/// The host of a request comes from the gateway, so the number of
+/// hosts the tun sees is the gateway's to decide. The bound keeps a
+/// gateway that sends a new host with every request from growing the
+/// tun's memory without limit.
+const MAX_CACHED_BACKEND_HOSTS: usize = 1024;
 
 /// How long the next address waits before it is tried alongside the
 /// first one.
@@ -113,7 +121,17 @@ const BACKEND_DNS_TTL: Duration = Duration::from_secs(30);
 /// The gap is short enough that a backend that only answers on the
 /// second address is reached at once, and long enough that the first
 /// address — the one the resolver put first — gets its chance alone.
+/// An attempt that **fails** releases the next one at once: an address
+/// that is refused must not delay the one that would have answered.
 const BACKEND_DIAL_STAGGER: Duration = Duration::from_millis(250);
+
+/// How long one backend address has to answer.
+///
+/// The wait is bounded because an address that does not answer at all
+/// — a black hole, or an address a backend has moved away from — would
+/// otherwise hold the request until the operating system's own timeout,
+/// which is minutes.
+const BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The outcome of one connect-and-serve cycle.
 ///
@@ -761,12 +779,13 @@ async fn serve_tun_session(
 /// out before the second one is tried costs the request seconds it
 /// does not have to wait.
 ///
-/// The resolution is cached for [`BACKEND_DNS_TTL`], so a burst of
-/// requests to one backend costs a single lookup. A cached address
+/// The resolution is cached for [`BACKEND_DNS_TTL`], so the requests
+/// that follow the first one reuse its addresses. A cached address
 /// that no longer answers is not trusted either: the host is looked up
-/// again, and the addresses it answers on now are tried.
+/// again, the addresses it answers on now are tried, and they replace
+/// the stale ones.
 async fn dial_target(host: String, port: u16) -> Result<TcpStream> {
-    let addrs = BACKEND_DNS
+    let (addrs, cached) = BACKEND_DNS
         .resolve(&host, || lookup_backend(&host))
         .await
         .map_err(|e| {
@@ -781,8 +800,16 @@ async fn dial_target(host: String, port: u16) -> Result<TcpStream> {
         Err(e) => e,
     };
 
-    // The addresses may be stale: the backend moved. Look the host up
-    // again and try the addresses it answers on now.
+    if !cached {
+        // The addresses came from the resolver and they do not answer:
+        // looking the host up again would give the same answer.
+        return Err(TunnelError::Io(std::io::Error::other(format!(
+            "no reachable address for {host}:{port}: {failure}"
+        ))));
+    }
+
+    // The cached addresses may be stale: the backend moved. Look the
+    // host up again and try the addresses it answers on now.
     let fresh = match lookup_backend(&host).await {
         Ok(fresh) if fresh != addrs => fresh,
         _ => {
@@ -791,6 +818,9 @@ async fn dial_target(host: String, port: u16) -> Result<TcpStream> {
             ))));
         }
     };
+    // The fresh addresses replace the stale ones: the next request
+    // must not pay for them again.
+    BACKEND_DNS.put(&host, &fresh);
     connect_backend(&fresh, port).await.map_err(|e| {
         TunnelError::Io(std::io::Error::other(format!(
             "no reachable address for {host}:{port}: {e}"
@@ -828,18 +858,34 @@ impl BackendDnsCache {
     }
 
     /// The addresses of `host`, as long as its resolution is fresh.
+    ///
+    /// An expired resolution is dropped: it is of no use, and the
+    /// host's entry would otherwise stay in the map for the life of
+    /// the process.
     fn get(&self, host: &str) -> Option<Vec<IpAddr>> {
-        let hosts = self.hosts.lock();
+        let mut hosts = self.hosts.lock();
         let entry = hosts.get(host)?;
         if entry.resolved_at.elapsed() >= self.ttl {
+            hosts.remove(host);
             return None;
         }
         Some(entry.addrs.clone())
     }
 
     /// Remember the addresses of `host`.
+    ///
+    /// The cache holds a bounded number of hosts. When it is full the
+    /// expired resolutions go first, and a host that does not fit is
+    /// not cached at all — the next request looks it up again.
     fn put(&self, host: &str, addrs: &[IpAddr]) {
-        self.hosts.lock().insert(
+        let mut hosts = self.hosts.lock();
+        if hosts.len() >= MAX_CACHED_BACKEND_HOSTS {
+            hosts.retain(|_, entry| entry.resolved_at.elapsed() < self.ttl);
+            if hosts.len() >= MAX_CACHED_BACKEND_HOSTS {
+                return;
+            }
+        }
+        hosts.insert(
             host.to_string(),
             BackendAddresses {
                 addrs: addrs.to_vec(),
@@ -849,21 +895,24 @@ impl BackendDnsCache {
     }
 
     /// The addresses of `host`: the cached ones while they are fresh,
-    /// the ones `lookup` returns otherwise.
-    async fn resolve<F, Fut>(&self, host: &str, lookup: F) -> std::io::Result<Vec<IpAddr>>
+    /// the ones `lookup` returns otherwise. The flag says whether the
+    /// addresses came from the cache — a resolution that did not is
+    /// the resolver's own answer, and looking the host up again would
+    /// give the same one.
+    async fn resolve<F, Fut>(&self, host: &str, lookup: F) -> std::io::Result<(Vec<IpAddr>, bool)>
     where
         F: Fn() -> Fut,
         Fut: Future<Output = std::io::Result<Vec<IpAddr>>>,
     {
         if let Some(addrs) = self.get(host) {
-            return Ok(addrs);
+            return Ok((addrs, true));
         }
         let addrs = lookup().await?;
         if addrs.is_empty() {
             return Err(std::io::Error::other("it did not resolve to any address"));
         }
         self.put(host, &addrs);
-        Ok(addrs)
+        Ok((addrs, false))
     }
 }
 
@@ -879,36 +928,66 @@ async fn lookup_backend(host: &str) -> std::io::Result<Vec<IpAddr>> {
 
 /// Try the addresses at the same time and keep the first that answers.
 ///
-/// The first address is tried at once and the next ones join a
-/// quarter of a second later. The first connection that succeeds wins;
-/// the attempts that are still running are dropped, and with them
-/// their sockets.
+/// The attempts follow the "Happy Eyeballs" rule of RFC 8305: the
+/// first address is tried at once, the next one joins a quarter of a
+/// second later, and an attempt that **fails** releases the next one
+/// at once. An address that is refused — the resolver hands out an
+/// IPv6 address for a backend that listens on IPv4 only — must not
+/// delay the address that would have answered.
+///
+/// Every attempt is bounded: an address that does not answer at all
+/// would otherwise hold the request until the operating system's own
+/// timeout, which is minutes.
+///
+/// The first connection that succeeds wins; the attempts that are
+/// still running are dropped, and with them their sockets.
 ///
 /// Nagle's algorithm is turned off on the socket that wins: the tun
 /// relays small writes, and Nagle would hold them back until the
 /// peer's acknowledgement came back.
 async fn connect_backend(addrs: &[IpAddr], port: u16) -> std::io::Result<TcpStream> {
     use futures_util::stream::{FuturesUnordered, StreamExt};
+    use tokio::sync::oneshot;
 
-    let mut attempts: FuturesUnordered<_> = addrs
-        .iter()
-        .enumerate()
-        .map(|(index, ip)| {
-            let addr = SocketAddr::new(*ip, port);
-            async move {
-                if index > 0 {
-                    tokio::time::sleep(BACKEND_DIAL_STAGGER * index as u32).await;
-                }
-                match TcpStream::connect(addr).await {
-                    Ok(stream) => Ok(stream),
-                    Err(e) => {
-                        debug!("tun: connect to {addr} failed: {e}");
-                        Err(e)
-                    }
+    let mut attempts: FuturesUnordered<_> = FuturesUnordered::new();
+    // The signal that releases the next attempt when this one fails.
+    let mut release: Option<oneshot::Receiver<()>> = None;
+    for (index, ip) in addrs.iter().enumerate() {
+        let addr = SocketAddr::new(*ip, port);
+        let (failed, wait) = oneshot::channel();
+        let previous = release.take();
+        attempts.push(async move {
+            if let Some(previous) = previous {
+                // The attempt before this one failed, or the stagger is
+                // over — whichever comes first.
+                tokio::select! {
+                    _ = previous => {}
+                    _ = tokio::time::sleep(BACKEND_DIAL_STAGGER * index as u32) => {}
                 }
             }
-        })
-        .collect();
+            let connected =
+                tokio::time::timeout(BACKEND_CONNECT_TIMEOUT, TcpStream::connect(addr)).await;
+            match connected {
+                Ok(Ok(stream)) => Ok(stream),
+                Ok(Err(e)) => {
+                    debug!("tun: connect to {addr} failed: {e}");
+                    let _ = failed.send(());
+                    Err(e)
+                }
+                Err(_) => {
+                    debug!(
+                        "tun: the backend at {addr} did not answer within {BACKEND_CONNECT_TIMEOUT:?}"
+                    );
+                    let _ = failed.send(());
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("the backend at {addr} did not answer"),
+                    ))
+                }
+            }
+        });
+        release = Some(wait);
+    }
 
     let mut last_err: Option<std::io::Error> = None;
     loop {
@@ -1032,9 +1111,11 @@ mod tests {
         };
 
         let cache = BackendDnsCache::new(Duration::from_secs(30));
-        let first = cache.resolve("backend.internal", &lookup).await.unwrap();
-        let second = cache.resolve("backend.internal", &lookup).await.unwrap();
+        let (first, cached) = cache.resolve("backend.internal", &lookup).await.unwrap();
+        let (second, cached_again) = cache.resolve("backend.internal", &lookup).await.unwrap();
         assert_eq!(first, second, "the cached addresses must be the same");
+        assert!(!cached, "the first resolution comes from the resolver");
+        assert!(cached_again, "the second resolution comes from the cache");
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
@@ -1050,6 +1131,25 @@ mod tests {
             calls.load(Ordering::SeqCst),
             3,
             "the host must be looked up again once the TTL is over"
+        );
+    }
+
+    /// An expired resolution is dropped from the cache: it is of no
+    /// use, and it would otherwise stay in the map for the life of the
+    /// process.
+    #[tokio::test]
+    async fn an_expired_resolution_leaves_the_cache() {
+        let cache = BackendDnsCache::new(Duration::from_millis(20));
+        cache.put(
+            "backend.internal",
+            &[IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+        );
+        assert!(cache.get("backend.internal").is_some());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(cache.get("backend.internal").is_none());
+        assert!(
+            !cache.hosts.lock().contains_key("backend.internal"),
+            "the expired resolution must not stay in the cache"
         );
     }
 
@@ -1069,6 +1169,34 @@ mod tests {
         assert!(
             BACKEND_DNS.get("127.0.0.1").is_some(),
             "the dial must leave the backend's addresses in the cache"
+        );
+    }
+
+    /// The addresses the host answers on now replace the stale ones.
+    ///
+    /// A backend that moved leaves the cache with an address that does
+    /// not answer. The tun looks the host up again, and the fresh
+    /// addresses must stay in the cache — the next request must not
+    /// pay for the stale ones again.
+    #[tokio::test]
+    async fn the_fresh_addresses_replace_the_stale_ones_in_the_cache() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // The stale address answers on nothing.
+        let stale = IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 9));
+        BACKEND_DNS.hosts.lock().remove("localhost");
+        BACKEND_DNS.put("localhost", &[stale]);
+
+        dial_target("localhost".to_string(), port).await.unwrap();
+
+        let cached = BACKEND_DNS
+            .get("localhost")
+            .expect("the host must be cached");
+        assert_ne!(
+            cached,
+            vec![stale],
+            "the stale addresses must have been replaced"
         );
     }
 
@@ -1094,6 +1222,40 @@ mod tests {
             stream.peer_addr().unwrap().port(),
             port,
             "the connection must be the one to the backend"
+        );
+    }
+
+    /// An address that is refused does not delay the next one.
+    ///
+    /// The resolver hands out an address for a backend that listens on
+    /// another one, and the first address is refused at once. The
+    /// address that answers must be tried right away — not after the
+    /// stagger.
+    #[tokio::test]
+    async fn a_refused_address_does_not_delay_the_next_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // Nothing listens on the second loopback address, so the
+        // attempt to it is refused at once.
+        let addrs = vec![
+            IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2)),
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        ];
+        let started = Instant::now();
+        let stream = tokio::time::timeout(Duration::from_secs(5), connect_backend(&addrs, port))
+            .await
+            .expect("the backend must be reached")
+            .expect("the backend must answer");
+        assert_eq!(
+            stream.peer_addr().unwrap().port(),
+            port,
+            "the connection must be the one to the backend"
+        );
+        assert!(
+            started.elapsed() < BACKEND_DIAL_STAGGER,
+            "a refused address must not delay the next one: {:?}",
+            started.elapsed()
         );
     }
 
