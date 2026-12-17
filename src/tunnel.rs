@@ -571,7 +571,18 @@ where
 // The relay
 // ---------------------------------------------------------------------------
 
-/// Copy bytes in both directions with **explicit half-close** handling.
+/// The size of the buffer each direction of the relay copies into.
+///
+/// The buffer is what a direction holds while the other one waits for
+/// the peer: a small buffer turns a slow peer into a stall.
+const RELAY_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Copy bytes in both directions.
+///
+/// The two directions run at the same time: a write that waits for
+/// the other side to accept the bytes must not keep the other
+/// direction from being read. A backend that answers while it reads
+/// deadlocks a splice that reads and writes one direction at a time.
 ///
 /// When one direction reaches end-of-file, only the *write* half of
 /// the other side is shut down; the other direction keeps running.
@@ -593,70 +604,17 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut a_read, mut a_write) = tokio::io::split(a);
-    let (mut b_read, mut b_write) = tokio::io::split(b);
-    let mut buf_ab = vec![0u8; 16 * 1024];
-    let mut buf_ba = vec![0u8; 16 * 1024];
-    let mut a_done = false;
-    let mut b_done = false;
-
-    while !(a_done && b_done) {
-        tokio::select! {
-            r = a_read.read(&mut buf_ab), if !a_done => {
-                match r {
-                    Ok(0) => {
-                        // The peer will not send anything more: shut
-                        // down the *write* half only, so the other
-                        // direction can still deliver a response.
-                        let _ = b_write.shutdown().await;
-                        a_done = true;
-                    }
-                    Ok(n) => {
-                        if let Err(e) = b_write.write_all(&buf_ab[..n]).await {
-                            // The other side is gone — tear both
-                            // directions down, or the loop would
-                            // spin on a failing write.
-                            let _ = a_write.shutdown().await;
-                            let _ = b_write.shutdown().await;
-                            return Err(TunnelError::Io(e));
-                        }
-                    }
-                    Err(e) => {
-                        // The read failed: the bytes that were still to
-                        // come will never come, so both directions go
-                        // down and the failure is reported.
-                        let _ = a_write.shutdown().await;
-                        let _ = b_write.shutdown().await;
-                        return Err(TunnelError::Io(e));
-                    }
-                }
-            }
-            r = b_read.read(&mut buf_ba), if !b_done => {
-                match r {
-                    Ok(0) => {
-                        let _ = a_write.shutdown().await;
-                        b_done = true;
-                    }
-                    Ok(n) => {
-                        if let Err(e) = a_write.write_all(&buf_ba[..n]).await {
-                            let _ = b_write.shutdown().await;
-                            let _ = a_write.shutdown().await;
-                            return Err(TunnelError::Io(e));
-                        }
-                    }
-                    Err(e) => {
-                        // The read failed: the bytes that were still to
-                        // come will never come, so both directions go
-                        // down and the failure is reported.
-                        let _ = b_write.shutdown().await;
-                        let _ = a_write.shutdown().await;
-                        return Err(TunnelError::Io(e));
-                    }
-                }
-            }
+    match tokio::io::copy_bidirectional_with_sizes(a, b, RELAY_BUFFER_SIZE, RELAY_BUFFER_SIZE).await
+    {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            // The failure ends the relay: both write halves go down,
+            // so the peer sees a FIN and not a connection that hangs.
+            let _ = a.shutdown().await;
+            let _ = b.shutdown().await;
+            Err(TunnelError::Io(e))
         }
     }
-    Ok(())
 }
 
 /// Serve one tunnel stream: read the CONNECT instruction, reach the

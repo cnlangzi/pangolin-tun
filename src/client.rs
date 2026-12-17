@@ -54,8 +54,8 @@ use crate::settings::{TransportSelector, TunSettings};
 use crate::tunnel::pin::PinStore;
 use crate::tunnel::quic::{QuicClientTransport, QuicConnectError, QuicHandshake};
 use crate::tunnel::ws::{
-    TUNNEL_HOSTNAME_HEADER, TUNNEL_PID_HEADER, TUNNEL_VERSION_HEADER, WsRole,
-    build_ws_upgrade_request, read_ws_accept_response, tunnel_over_websocket,
+    TUNNEL_HOSTNAME_HEADER, TUNNEL_PID_HEADER, TUNNEL_VERSION_HEADER, build_ws_upgrade_request,
+    read_ws_accept_response, tunnel_over_websocket,
 };
 use crate::tunnel::{
     AuthLine, TUNNEL_PROTOCOL_VERSION, TransportKind, TunnelRole, TunnelTransport,
@@ -543,14 +543,11 @@ impl TunnelClient {
             ))
         })?
         .map_err(|e| TunnelError::Refused(format!("the gateway refused the upgrade: {e}")))?;
-        let ws = fastwebsockets::WebSocket::after_handshake(
-            OwnedTcpHalf {
-                reader: tcp_read,
-                writer: tcp_write,
-            },
-            WsRole::Client,
-        );
-        let tunnel = tunnel_over_websocket(ws, TunnelRole::Client);
+        let transport = OwnedTcpHalf {
+            reader: tcp_read,
+            writer: tcp_write,
+        };
+        let tunnel = tunnel_over_websocket(transport, TunnelRole::Client);
         info!(
             "tun {} connected to ngx {} over the WebSocket/TCP transport",
             self.settings.name, self.settings.server

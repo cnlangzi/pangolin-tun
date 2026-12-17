@@ -38,7 +38,6 @@ use pangolin_tun::{
     TunnelRole,
     TunnelStream,
     TunnelTransport,
-    WsRole,
     WsUpgradeRequest,
     // The re-exports the gateway uses.
     YamuxStream,
@@ -80,7 +79,6 @@ use pangolin_tun::{
     serve_tunnel_stream,
     transport_config,
     tunnel_over_websocket,
-    wrap_websocket,
     write_http_error,
     write_ws_accept_response,
 };

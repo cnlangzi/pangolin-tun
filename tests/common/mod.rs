@@ -19,10 +19,9 @@ use std::time::Duration;
 use pangolin_tun::{
     AuthLine, QuicCert, QuicServerTransport, Result, SessionOutcome, TUNNEL_PROTOCOL_VERSION,
     TransportKind, TransportSelector, TunSettings, TunnelClient, TunnelRole, TunnelStream,
-    TunnelTransport, WsRole, WsUpgradeRequest, YamuxTunnel, bind_endpoint, decode_auth,
-    encode_auth_reply, encode_connect, install_crypto_provider, read_crlf_line,
-    read_ws_upgrade_request, transport_config, tunnel_over_websocket, wrap_websocket,
-    write_http_error, write_ws_accept_response,
+    TunnelTransport, WsUpgradeRequest, YamuxTunnel, bind_endpoint, decode_auth, encode_auth_reply,
+    encode_connect, install_crypto_provider, read_crlf_line, read_ws_upgrade_request,
+    transport_config, tunnel_over_websocket, write_http_error, write_ws_accept_response,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -34,6 +33,15 @@ pub const DEADLINE: Duration = Duration::from_secs(15);
 /// The longest a test waits for something that waits out a timeout the
 /// crate defines — the AUTH reply timeout is 10 seconds.
 pub const LONG_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The longest a test waits for a transfer of tens of megabytes.
+///
+/// A transfer of this size is not instant, and a slow machine must
+/// not turn it into a failure.
+pub const TRANSFER_DEADLINE: Duration = Duration::from_secs(60);
+
+/// How many bytes a full-duplex transfer carries in each direction.
+pub const FULL_DUPLEX_SIZE: usize = 64 * 1024 * 1024;
 
 /// The bearer token the tun sends.
 pub const TOKEN: &str = "secret-token";
@@ -654,8 +662,7 @@ async fn serve_tcp(
             if write_ws_accept_response(&mut stream, &key).await.is_err() {
                 return;
             }
-            let ws = wrap_websocket(stream, WsRole::Server);
-            let tunnel = tunnel_over_websocket(ws, TunnelRole::Server);
+            let tunnel = tunnel_over_websocket(stream, TunnelRole::Server);
             let _ = tx.send(TcpSession {
                 upgrade: request,
                 tunnel: Some(tunnel),
@@ -823,6 +830,19 @@ where
     B: Fn(Wired) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    each_transport_within(DEADLINE, body).await;
+}
+
+/// Run a scenario once per transport, with a deadline of the
+/// scenario's own.
+///
+/// A scenario that moves tens of megabytes needs more time than one
+/// that exchanges a ping.
+pub async fn each_transport_within<B, Fut>(deadline: Duration, body: B)
+where
+    B: Fn(Wired) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     for kind in [TransportKind::Quic, TransportKind::Tcp] {
         let gateway = Gateway::bind(QuicMode::Serve, AuthReply::Accept, UpgradeReply::Accept).await;
         let dir = tempfile::tempdir().unwrap();
@@ -832,7 +852,7 @@ where
             .await
             .expect("the gateway must not hang");
         tokio::time::timeout(
-            DEADLINE,
+            deadline,
             body(Wired {
                 kind,
                 gateway,
@@ -843,6 +863,51 @@ where
         .await
         .expect("the scenario must not hang");
     }
+}
+
+/// Write [`FULL_DUPLEX_SIZE`] bytes into the tunnel and read the same
+/// number of bytes back — at the same time.
+///
+/// The two directions run at once: a splice that reads one direction
+/// and writes the other, one after the other, fills both socket
+/// buffers and waits for a peer that waits for it.
+pub async fn full_duplex_transfer(stream: TunnelStream) {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let sending = tokio::spawn(async move {
+        let chunk = vec![0x5au8; 64 * 1024];
+        let mut sent = 0;
+        while sent < FULL_DUPLEX_SIZE {
+            let n = chunk.len().min(FULL_DUPLEX_SIZE - sent);
+            writer
+                .write_all(&chunk[..n])
+                .await
+                .expect("write the request");
+            sent += n;
+            if sent % (8 * 1024 * 1024) == 0 {
+                eprintln!("PROGRESS sent={sent}");
+            }
+        }
+        writer.flush().await.expect("flush the request");
+        eprintln!("PROGRESS sent done");
+    });
+
+    let mut received = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    while received < FULL_DUPLEX_SIZE {
+        let n = reader.read(&mut buf).await.expect("read the answer");
+        assert!(n > 0, "the tunnel ended before the answer was complete");
+        assert!(
+            buf[..n].iter().all(|byte| *byte == 0x5a),
+            "the answer must be the bytes that were sent"
+        );
+        received += n;
+        if received % (8 * 1024 * 1024) < n {
+            eprintln!("PROGRESS received={received}");
+        }
+    }
+    eprintln!("PROGRESS received done");
+
+    sending.await.expect("the writer must not panic");
 }
 
 /// Open a stream to the tun and write the CONNECT instruction.

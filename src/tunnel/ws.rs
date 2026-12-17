@@ -9,6 +9,7 @@
 //! QUIC attempt failed because the gateway was *unreachable* — never
 //! when it failed because the gateway was *untrusted* or *refused*.
 
+use std::collections::VecDeque;
 use std::io::{Error, ErrorKind};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use fastwebsockets::{Frame, OpCode, Payload, WebSocket};
-use log::debug;
+use log::{debug, warn};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 
@@ -25,10 +26,6 @@ use yamux::{Config as YamuxConfig, Session, StreamHandle};
 
 use crate::error::{Error as TunnelError, Result};
 use crate::tunnel::{TunnelRole, TunnelStream, TunnelTransport};
-
-/// The `fastwebsockets` role, re-exported for callers that construct
-/// WebSocket objects manually.
-pub use fastwebsockets::Role as WsRole;
 
 /// A stream of the WebSocket transport.
 ///
@@ -159,8 +156,8 @@ fn yamux_config() -> YamuxConfig {
     }
 }
 
-/// A live tunnel: yamux session over a fastwebsockets
-/// WebSocket, glued by a `WsBridge` task.
+/// A live tunnel: yamux session over a WebSocket, glued by a
+/// `WsBridge` task.
 ///
 /// The session is owned by a single task (spawned by
 /// [`tunnel_over_websocket`]) and is driven from there.
@@ -278,15 +275,18 @@ impl TunnelTransport for YamuxTunnel {
     }
 }
 
-/// Build a `YamuxTunnel` over an already-handshaken
-/// `fastwebsockets::WebSocket<S>`.
+/// Build a `YamuxTunnel` over a WebSocket transport.
 ///
-/// The `WebSocket` is moved into a `WsBridge` task that
-/// ferries bytes between the WS frame protocol and a
-/// `tokio::io::DuplexStream`. Yamux operates on the duplex
-/// stream, which is an in-memory byte pipe that quacks like
-/// `AsyncRead + AsyncWrite + Unpin`.
-pub fn tunnel_over_websocket<S>(ws: WebSocket<S>, role: TunnelRole) -> YamuxTunnel
+/// The transport is the stream the WebSocket upgrade ran on: the
+/// crate builds the WebSocket itself, so the caller does not have to
+/// know the frame protocol's settings — and no `fastwebsockets` type
+/// reaches the caller's code.
+///
+/// The transport is moved into a `WsBridge` task that ferries bytes
+/// between the WS frame protocol and a `tokio::io::DuplexStream`.
+/// Yamux operates on the duplex stream, which is an in-memory byte
+/// pipe that quacks like `AsyncRead + AsyncWrite + Unpin`.
+pub fn tunnel_over_websocket<S>(stream: S, role: TunnelRole) -> YamuxTunnel
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -316,8 +316,8 @@ where
     // — and no risk of a long-poll on `next()` blocking
     // other callers.
     let bridge = tokio::spawn(async move {
-        // Bridge the WS and the duplex.
-        let bridge_fut = ws_bridge(ws, ws_side);
+        // Bridge the WebSocket and the duplex.
+        let bridge_fut = ws_bridge(stream, role, ws_side);
         // Drive the session.
         let driver_fut = session_driver(guard, open_rx, accept_rx);
         // Whichever finishes first cancels the other.
@@ -337,6 +337,14 @@ where
     }
 }
 
+/// How many inbound streams the driver keeps while no accept is
+/// waiting for them.
+///
+/// The queue is the driver's own accept backlog: a stream that
+/// arrives before anybody asks for it waits here instead of being
+/// dropped. The bound is the one tokio-yamux keeps for itself.
+const MAX_QUEUED_STREAMS: usize = 256;
+
 /// Single-task driver for a `yamux::Session` over a
 /// `tokio::io::DuplexStream`. Owns the session; pumps its
 /// `Stream` impl to route incoming stream-open events to
@@ -349,8 +357,11 @@ async fn session_driver(
 ) {
     use futures_util::StreamExt;
     let session_ended = guard.session_ended.clone();
-    let mut pending_accepts: std::collections::VecDeque<oneshot::Sender<Result<YamuxStream>>> =
-        std::collections::VecDeque::new();
+    let mut pending_accepts: VecDeque<oneshot::Sender<Result<YamuxStream>>> = VecDeque::new();
+    // The streams that arrived while nobody was waiting for one.
+    let mut queued: VecDeque<YamuxStream> = VecDeque::new();
+    // Whether the session failed, as opposed to ending.
+    let mut failed = false;
     loop {
         tokio::select! {
             biased;
@@ -364,7 +375,14 @@ async fn session_driver(
             // Accept-stream requests from callers.
             req = accept_rx.recv() => {
                 let Some(req) = req else { break; };
-                pending_accepts.push_back(req);
+                // A stream that arrived before the accept waits in
+                // the queue: it is handed over now.
+                match queued.pop_front() {
+                    Some(stream) => {
+                        let _ = req.send(Ok(stream));
+                    }
+                    None => pending_accepts.push_back(req),
+                }
             }
             // Incoming yamux events: an opened stream
             // (server side) is dispatched to the next
@@ -372,12 +390,28 @@ async fn session_driver(
             ev = guard.session.next() => {
                 match ev {
                     Some(Ok(stream)) => {
-                        if let Some(reply) = pending_accepts.pop_front() {
-                            let _ = reply.send(Ok(YamuxStream::new(stream, session_ended.clone())));
+                        let stream = YamuxStream::new(stream, session_ended.clone());
+                        match pending_accepts.pop_front() {
+                            Some(reply) => {
+                                let _ = reply.send(Ok(stream));
+                            }
+                            None => {
+                                // Nobody is waiting for it yet: the
+                                // stream waits in the queue instead of
+                                // being dropped.
+                                if queued.len() < MAX_QUEUED_STREAMS {
+                                    queued.push_back(stream);
+                                } else {
+                                    // The queue is full: the stream is
+                                    // dropped, and the remote opener
+                                    // sees a RST.
+                                    warn!(
+                                        "tunnel: {} inbound streams are already waiting — the stream is dropped",
+                                        queued.len()
+                                    );
+                                }
+                            }
                         }
-                        // If nobody is waiting, drop the
-                        // stream — the remote opener will
-                        // see a RST.
                     }
                     // `session.next()` yields Err only for **session-level**
                     // fatals — today this is exclusively the yamux
@@ -415,6 +449,7 @@ async fn session_driver(
                         // Without this, every session end looks
                         // identical in the logs.
                         debug!("tunnel: session ended with error: {e}");
+                        failed = true;
                         break;
                     }
                     None => break,
@@ -422,13 +457,21 @@ async fn session_driver(
             }
         }
     }
-    // Session ended: drain pending acceptors with an EOF
-    // error so they don't hang.
-    while let Some(reply) = pending_accepts.pop_front() {
-        let _ = reply.send(Err(TunnelError::Io(Error::new(
-            ErrorKind::UnexpectedEof,
-            "yamux session ended",
-        ))));
+    // The session ended: the pending acceptors must not hang. A
+    // session that failed answers them with the failure; a session
+    // that ended closes the tunnel, and their accept sees the end of
+    // the tunnel and not an error.
+    if failed {
+        while let Some(reply) = pending_accepts.pop_front() {
+            let _ = reply.send(Err(TunnelError::Io(Error::new(
+                ErrorKind::UnexpectedEof,
+                "yamux session ended",
+            ))));
+        }
+    } else {
+        // Dropping the replies is what tells the acceptors that the
+        // tunnel is over.
+        pending_accepts.clear();
     }
 }
 
@@ -436,83 +479,230 @@ async fn session_driver(
 // WsBridge: ferries bytes between a WebSocket and a DuplexStream.
 // ---------------------------------------------------------------------------
 
-/// Bridge task: pump bytes from a `WebSocket` to a
+/// The largest WebSocket message the bridge accepts.
+const MAX_WS_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+
+/// The size of the buffer the bridge reads the tunnel's bytes into.
+const BRIDGE_BUFFER_SIZE: usize = 64 * 1024;
+
+/// The `fastwebsockets` role that goes with a tunnel role.
+///
+/// The tunnel's role is the only source: a WebSocket whose role
+/// contradicts the tunnel's would mask the wrong way and unmask
+/// frames that must not be unmasked.
+fn ws_role(role: TunnelRole) -> fastwebsockets::Role {
+    match role {
+        TunnelRole::Server => fastwebsockets::Role::Server,
+        TunnelRole::Client => fastwebsockets::Role::Client,
+    }
+}
+
+/// Bridge task: pump bytes between the WebSocket and the
 /// `DuplexStream` (in both directions).
 ///
-/// Each WebSocket Binary frame is a chunk of bytes on the
-/// duplex stream; the receiving side reads them
-/// transparently. The bridge is symmetric: the *y* end of
-/// the duplex is owned by yamux; the *s* end is owned by
-/// this task. On EOF from either side, the task ends.
-async fn ws_bridge<S>(mut ws: WebSocket<S>, mut s: tokio::io::DuplexStream)
+/// Each WebSocket Binary frame is a chunk of bytes on the duplex
+/// stream; the receiving side reads them transparently. The bridge
+/// is symmetric: the *y* end of the duplex is owned by yamux; the
+/// *s* end is owned by this task.
+///
+/// The two directions run as two independent futures. A write that
+/// waits for a socket buffer to drain must not keep the other
+/// direction from being read — a bridge that waits in one direction
+/// waits in both, and the tunnel stalls with it.
+async fn ws_bridge<S>(stream: S, role: TunnelRole, duplex: tokio::io::DuplexStream)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut buffer = vec![0u8; 16 * 1024];
-    // We need two pump directions in one task. We use
-    // tokio::select! on (read WS frame, read from duplex).
-    // When the duplex's reader returns EOF, the bridge
-    // sends a Close frame on the WS and ends. When the
-    // WS read returns None (Close), the bridge shuts
-    // down the duplex writer and ends.
-    let mut ws_closed = false;
-    let mut duplex_closed = false;
+    let (read_half, write_half) = tokio::io::split(stream);
+    let role = ws_role(role);
+
+    let mut reader = WebSocket::after_handshake(ReadSide { inner: read_half }, role);
+    // The pong and the close echo are the write side's business: a
+    // read side that answered them would write into the byte stream
+    // the tunnel reads.
+    reader.set_auto_pong(false);
+    reader.set_auto_close(false);
+    reader.set_max_message_size(MAX_WS_MESSAGE_SIZE);
+
+    let writer = Arc::new(tokio::sync::Mutex::new(WebSocket::after_handshake(
+        WriteSide { inner: write_half },
+        role,
+    )));
+
+    let (duplex_read, duplex_write) = tokio::io::split(duplex);
+    tokio::join!(
+        pump_to_websocket(duplex_read, writer.clone()),
+        pump_from_websocket(reader, duplex_write, writer),
+    );
+}
+
+/// The tunnel's bytes towards the WebSocket.
+///
+/// The end of the tunnel's byte stream is a close frame: the peer
+/// learns that the tunnel is over instead of waiting for a socket to
+/// time out.
+async fn pump_to_websocket<S>(
+    mut duplex: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    writer: Arc<tokio::sync::Mutex<WebSocket<WriteSide<S>>>>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut buffer = vec![0u8; BRIDGE_BUFFER_SIZE];
     loop {
-        if ws_closed && duplex_closed {
-            return;
+        let read = duplex.read(&mut buffer).await;
+        let n = match read {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let frame = Frame::new(true, OpCode::Binary, None, Payload::Borrowed(&buffer[..n]));
+        if writer.lock().await.write_frame(frame).await.is_err() {
+            break;
         }
-        tokio::select! {
-            // duplex → WS
-            res = s.read(&mut buffer), if !duplex_closed => {
-                match res {
-                    Ok(0) => {
-                        // yamux closed its end → send Close frame
-                        let close_frame = Frame::new(true, OpCode::Close, None, Payload::Owned(Vec::new()));
-                        if ws.write_frame(close_frame).await.is_err() {
-                            return;
-                        }
-                        duplex_closed = true;
-                    }
-                    Ok(n) => {
-                        let frame = Frame::new(true, OpCode::Binary, None, Payload::Borrowed(&buffer[..n]));
-                        if ws.write_frame(frame).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(_) => {
-                        let _ = ws.write_frame(Frame::new(true, OpCode::Close, None, Payload::Owned(Vec::new()))).await;
-                        return;
-                    }
+    }
+    close_websocket(&writer).await;
+}
+
+/// The WebSocket's frames towards the tunnel's byte stream.
+///
+/// The pong and the close echo are written here: the read side of
+/// the WebSocket does not write, so the frames that answer the peer
+/// have to come from the write side.
+async fn pump_from_websocket<S>(
+    mut reader: WebSocket<ReadSide<S>>,
+    mut duplex: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    writer: Arc<tokio::sync::Mutex<WebSocket<WriteSide<S>>>>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    loop {
+        let frame = match reader.read_frame().await {
+            Ok(frame) => frame,
+            Err(_) => break,
+        };
+        match frame.opcode {
+            OpCode::Binary => {
+                if duplex.write_all(&frame.payload).await.is_err() {
+                    break;
                 }
             }
-            // WS → duplex
-            res = ws.read_frame(), if !ws_closed => {
-                match res {
-                    Ok(frame) => match frame.opcode {
-                        OpCode::Binary => {
-                            let payload = frame.payload.to_vec();
-                            if s.write_all(&payload).await.is_err() {
-                                return;
-                            }
-                        }
-                        OpCode::Close => {
-                            let _ = s.shutdown().await;
-                            ws_closed = true;
-                        }
-                        OpCode::Ping | OpCode::Pong => {
-                            // auto-pong handled by fastwebsockets
-                        }
-                        other => {
-                            debug!("ws bridge: ignoring opcode {:?}", other);
-                        }
-                    },
-                    Err(_) => {
-                        let _ = s.shutdown().await;
-                        return;
-                    }
+            OpCode::Close => {
+                close_websocket(&writer).await;
+                break;
+            }
+            OpCode::Ping => {
+                let pong = Frame::pong(frame.payload);
+                if writer.lock().await.write_frame(pong).await.is_err() {
+                    break;
                 }
             }
+            OpCode::Pong => {}
+            other => {
+                debug!("ws bridge: ignoring opcode {other:?}");
+            }
         }
+    }
+    // The WebSocket is gone: the tunnel reads the end of the file.
+    let _ = duplex.shutdown().await;
+}
+
+/// Tell the peer that the tunnel is over.
+async fn close_websocket<S>(writer: &Arc<tokio::sync::Mutex<WebSocket<WriteSide<S>>>>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let frame = Frame::new(true, OpCode::Close, None, Payload::Owned(Vec::new()));
+    let _ = writer.lock().await.write_frame(frame).await;
+}
+
+/// The read half of the transport.
+///
+/// `fastwebsockets` holds a stream that reads *and* writes, so the
+/// read half carries a write that fails: the read side of the
+/// WebSocket never writes.
+struct ReadSide<S> {
+    inner: tokio::io::ReadHalf<S>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ReadSide<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<S> AsyncWrite for ReadSide<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Err(Error::new(
+            ErrorKind::Unsupported,
+            "the read half of the transport cannot write",
+        )))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// The write half of the transport.
+///
+/// `fastwebsockets` holds a stream that reads *and* writes, so the
+/// write half carries a read that fails: the write side of the
+/// WebSocket never reads.
+struct WriteSide<S> {
+    inner: tokio::io::WriteHalf<S>,
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for WriteSide<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+impl<S> AsyncRead for WriteSide<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Err(Error::new(
+            ErrorKind::Unsupported,
+            "the write half of the transport cannot read",
+        )))
     }
 }
 
@@ -845,20 +1035,8 @@ where
     }
 }
 
-/// Wrap an `AsyncRead+AsyncWrite` stream as a
-/// `fastwebsockets::WebSocket<S>` after the WS upgrade has
-/// already been performed manually. Used by both the tun
-/// client and the gateway after a successful handshake.
-pub fn wrap_websocket<S>(stream: S, role: WsRole) -> WebSocket<S>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    WebSocket::after_handshake(stream, role)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::future::poll_fn;
     use std::time::Duration;
 
     use super::*;
@@ -868,35 +1046,59 @@ mod tests {
     fn tunnel_pair() -> (YamuxTunnel, YamuxTunnel) {
         let (client_side, server_side) = tokio::io::duplex(64 * 1024);
         (
-            tunnel_over_websocket(
-                wrap_websocket(client_side, WsRole::Client),
-                TunnelRole::Client,
-            ),
-            tunnel_over_websocket(
-                wrap_websocket(server_side, WsRole::Server),
-                TunnelRole::Server,
-            ),
+            tunnel_over_websocket(client_side, TunnelRole::Client),
+            tunnel_over_websocket(server_side, TunnelRole::Server),
         )
     }
 
     /// Open a stream on the client and accept it on the server.
-    ///
-    /// The tunnel's driver drops a stream that arrives while nobody
-    /// waits for it, so the accept request has to be on its way
-    /// before the client opens the stream.
     async fn open_and_accept(
         client: &YamuxTunnel,
         server: &YamuxTunnel,
     ) -> (YamuxStream, YamuxStream) {
-        let mut accept = Box::pin(server.accept_stream());
-        // Poll the acceptor once: the request is sent, and no stream
-        // can have arrived yet.
-        let pending = poll_fn(|cx| Poll::Ready(accept.as_mut().poll(cx))).await;
-        assert!(pending.is_pending(), "no stream has been opened yet");
-
         let client_stream = client.open_stream().await.unwrap();
-        let server_stream = accept.await.unwrap().unwrap();
+        let server_stream = server.accept_stream().await.unwrap().unwrap();
         (client_stream, server_stream)
+    }
+
+    /// A burst of streams is not dropped.
+    ///
+    /// The streams are opened before the first accept: a stream that
+    /// arrives while nobody waits for it has to wait in the driver's
+    /// queue. A driver that drops it resets the stream, and the peer
+    /// sees a broken stream instead of a request.
+    #[tokio::test]
+    async fn a_burst_of_streams_is_not_dropped() {
+        const COUNT: usize = 200;
+
+        let (client, server) = tunnel_pair();
+
+        let mut opened = Vec::new();
+        for _ in 0..COUNT {
+            opened.push(client.open_stream().await.unwrap());
+        }
+
+        let mut accepted = Vec::new();
+        for _ in 0..COUNT {
+            let stream = tokio::time::timeout(Duration::from_secs(5), server.accept_stream())
+                .await
+                .expect("the accept must not hang")
+                .expect("the session must not end")
+                .expect("the stream must not fail");
+            accepted.push(stream);
+        }
+
+        // Every stream still carries bytes.
+        for (index, (client_stream, server_stream)) in
+            opened.iter_mut().zip(accepted.iter_mut()).enumerate()
+        {
+            let payload = format!("stream-{index}");
+            client_stream.write_all(payload.as_bytes()).await.unwrap();
+            client_stream.flush().await.unwrap();
+            let mut answer = vec![0u8; payload.len()];
+            server_stream.read_exact(&mut answer).await.unwrap();
+            assert_eq!(answer, payload.as_bytes());
+        }
     }
 
     /// The `Sec-WebSocket-Accept` value is the RFC 6455 §1.3
