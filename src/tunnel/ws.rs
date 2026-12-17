@@ -144,6 +144,17 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use sha1::{Digest, Sha1};
 
+/// The largest window a yamux stream may grow to, in bytes.
+///
+/// The yamux protocol opens every stream with a fixed 256 KiB window
+/// and grows it with window-update frames. The window is the
+/// bandwidth-delay product of the stream: at the 100 ms round trip a
+/// tun sees across the internet, 4 MiB carries about 40 MB/s — enough
+/// for a large transfer or a busy event stream. The fixed 256 KiB
+/// window carries about 2.5 MB/s, and it is what a stream is stuck
+/// with as long as the window never grows.
+pub const YAMUX_MAX_STREAM_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
+
 /// yamux session config tuned for the HTTP-reverse-proxy
 /// traffic shape Pangolin sees. Defaults are mostly fine —
 /// `max_stream_count` is set explicitly so the limit is part
@@ -151,9 +162,14 @@ use sha1::{Digest, Sha1};
 /// between versions). It bounds the streams a session carries;
 /// the streams that arrive before anybody accepts them wait in
 /// the driver's own queue (see [`MAX_QUEUED_STREAMS`]).
+/// `max_stream_window_size` is set for the same reason: the window
+/// a stream may grow to is part of the code we own, and the
+/// protocol's fixed 256 KiB window is too small for the traffic a
+/// tunnel carries.
 fn yamux_config() -> YamuxConfig {
     YamuxConfig {
         max_stream_count: 4096,
+        max_stream_window_size: YAMUX_MAX_STREAM_WINDOW_SIZE,
         ..YamuxConfig::default()
     }
 }
@@ -1265,6 +1281,27 @@ mod tests {
         assert_eq!(
             compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    /// The window a yamux stream may grow to is beyond the window the
+    /// protocol opens a stream with.
+    ///
+    /// The protocol opens every stream with a fixed 256 KiB window
+    /// and grows it with window-update frames. A session that never
+    /// grows it holds a stream at about 2.5 MB/s over a 100 ms round
+    /// trip, however fast the link is.
+    #[test]
+    fn yamux_stream_window_grows_beyond_initial() {
+        let config = yamux_config();
+        assert!(
+            config.max_stream_window_size > tokio_yamux::config::INITIAL_STREAM_WINDOW,
+            "the window must grow beyond the protocol's initial window: {}",
+            config.max_stream_window_size
+        );
+        assert_eq!(
+            config.max_stream_window_size, YAMUX_MAX_STREAM_WINDOW_SIZE,
+            "the window must be the one the crate documents"
         );
     }
 

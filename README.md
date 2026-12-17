@@ -57,6 +57,42 @@ the fallback is unencrypted, so it would hand the bearer token to whoever is
 presenting the wrong certificate, or carry a token the gateway already
 refused.
 
+## Compatibility
+
+The wire format is the one of protocol version 3, which 0.4.0 and 0.5.0 both
+speak: a 0.5.0 tun talks to a 0.4.0 gateway and the other way round.
+
+What a session can carry is a matter of the transport parameters, and each end
+sets its own. A QUIC session's stream limit is the limit the **receiving** end
+advertises, and a yamux stream's window is the grant of the end that receives
+the bytes. A pair therefore reaches the full numbers only when both ends run
+0.5.0 — every combination works.
+
+### QUIC: the streams a session may carry
+
+| Gateway | Tun | The gateway may open | The tun may open |
+| --- | --- | --- | --- |
+| 0.4.0 | 0.4.0 | 100 | 100 |
+| 0.4.0 | 0.5.0 | 4096 | 100 |
+| 0.5.0 | 0.4.0 | 100 | 4096 |
+| 0.5.0 | 0.5.0 | 4096 | 4096 |
+
+The gateway opens a stream per request, so the first column is the one that
+binds: a hundred long-lived requests exhaust it.
+
+### WebSocket over TCP: the window a stream may grow to
+
+| Gateway | Tun | The window |
+| --- | --- | --- |
+| 0.4.0 | 0.4.0 | 256 KiB |
+| 0.4.0 | 0.5.0 | 256 KiB |
+| 0.5.0 | 0.4.0 | 256 KiB |
+| 0.5.0 | 0.5.0 | 4 MiB |
+
+The tun's backend handling — the cached addresses, the parallel dial and the
+backend socket without Nagle — is local to the tun and puts nothing new on the
+wire.
+
 ## The gateway's QUIC endpoint
 
 The gateway serves QUIC on one UDP port. There are two ways to bind that

@@ -40,11 +40,14 @@
 //! bearer token to whoever is presenting the wrong certificate, or
 //! carry a token the gateway already refused.
 
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use log::{debug, error, info, warn};
+use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::sleep;
@@ -94,6 +97,23 @@ const AUTH_REPLY_TIMEOUT_SECS: u64 = 10;
 /// The bound matches [`AUTH_REPLY_TIMEOUT_SECS`]: a wedged gateway
 /// costs the same wait on either transport.
 const UPGRADE_REPLY_TIMEOUT_SECS: u64 = 10;
+
+/// How long a resolved backend host stays in the cache.
+///
+/// A tun resolves the same backend host once per request, and every
+/// one of those lookups costs the resolver's round trip. The window
+/// is short enough that a backend that moved is picked up soon, and
+/// long enough that a burst of requests to one backend costs a single
+/// lookup.
+const BACKEND_DNS_TTL: Duration = Duration::from_secs(30);
+
+/// How long the next address waits before it is tried alongside the
+/// first one.
+///
+/// The gap is short enough that a backend that only answers on the
+/// second address is reached at once, and long enough that the first
+/// address — the one the resolver put first — gets its chance alone.
+const BACKEND_DIAL_STAGGER: Duration = Duration::from_millis(250);
 
 /// The outcome of one connect-and-serve cycle.
 ///
@@ -731,38 +751,183 @@ async fn serve_tun_session(
 /// backend that is only reachable from the tun's side is reachable
 /// through the tunnel.
 ///
-/// Every address the resolver returns is tried, not just the first:
-/// `lookup_host` ordering is OS-dependent (Linux lists `::1` before
-/// `127.0.0.1` for `localhost`), and the back-half of the connection
-/// failures are "wrong address family" — the backend only listens on
-/// v4 but the resolver hands us v6 first.
+/// The addresses are tried at the same time: the first one at once,
+/// the next ones a quarter of a second apart. Every address the
+/// resolver returns is tried, not just the first: `lookup_host`
+/// ordering is OS-dependent (Linux lists `::1` before `127.0.0.1` for
+/// `localhost`), and the back-half of the connection failures are
+/// "wrong address family" — the backend only listens on v4 but the
+/// resolver hands us v6 first. Waiting for the first address to time
+/// out before the second one is tried costs the request seconds it
+/// does not have to wait.
+///
+/// The resolution is cached for [`BACKEND_DNS_TTL`], so a burst of
+/// requests to one backend costs a single lookup. A cached address
+/// that no longer answers is not trusted either: the host is looked up
+/// again, and the addresses it answers on now are tried.
 async fn dial_target(host: String, port: u16) -> Result<TcpStream> {
-    let addrs = tokio::net::lookup_host((host.as_str(), port))
+    let addrs = BACKEND_DNS
+        .resolve(&host, || lookup_backend(&host))
         .await
         .map_err(|e| {
             TunnelError::Io(std::io::Error::other(format!(
                 "DNS lookup failed for {host}: {e}"
             )))
         })?;
-    let mut last_err: Option<std::io::Error> = None;
-    for addr in addrs {
-        match TcpStream::connect(addr).await {
-            Ok(stream) => return Ok(stream),
-            Err(e) => {
-                debug!(
-                    "tun: connect to {} failed: {} — trying the next address",
-                    addr, e
-                );
-                last_err = Some(e);
-            }
+
+    let first = connect_backend(&addrs, port).await;
+    let failure = match first {
+        Ok(stream) => return Ok(stream),
+        Err(e) => e,
+    };
+
+    // The addresses may be stale: the backend moved. Look the host up
+    // again and try the addresses it answers on now.
+    let fresh = match lookup_backend(&host).await {
+        Ok(fresh) if fresh != addrs => fresh,
+        _ => {
+            return Err(TunnelError::Io(std::io::Error::other(format!(
+                "no reachable address for {host}:{port}: {failure}"
+            ))));
+        }
+    };
+    connect_backend(&fresh, port).await.map_err(|e| {
+        TunnelError::Io(std::io::Error::other(format!(
+            "no reachable address for {host}:{port}: {e}"
+        )))
+    })
+}
+
+/// The addresses of a backend host and the time they were resolved.
+struct BackendAddresses {
+    /// The addresses the host resolved to.
+    addrs: Vec<IpAddr>,
+    /// When the host was resolved.
+    resolved_at: Instant,
+}
+
+/// The cache of the backend hosts the tun has resolved.
+///
+/// A tun resolves the same backend host once per request, and every
+/// one of those lookups costs the resolver's round trip. The cache
+/// holds the addresses of a host for [`BACKEND_DNS_TTL`].
+struct BackendDnsCache {
+    /// How long a resolution stays in the cache.
+    ttl: Duration,
+    /// The resolved hosts, by name.
+    hosts: Mutex<HashMap<String, BackendAddresses>>,
+}
+
+impl BackendDnsCache {
+    /// A cache that keeps a resolution for `ttl`.
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            hosts: Mutex::new(HashMap::new()),
         }
     }
-    Err(TunnelError::Io(std::io::Error::other(format!(
-        "no reachable address for {host}:{port}: {}",
-        last_err
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "no addresses".into())
-    ))))
+
+    /// The addresses of `host`, as long as its resolution is fresh.
+    fn get(&self, host: &str) -> Option<Vec<IpAddr>> {
+        let hosts = self.hosts.lock();
+        let entry = hosts.get(host)?;
+        if entry.resolved_at.elapsed() >= self.ttl {
+            return None;
+        }
+        Some(entry.addrs.clone())
+    }
+
+    /// Remember the addresses of `host`.
+    fn put(&self, host: &str, addrs: &[IpAddr]) {
+        self.hosts.lock().insert(
+            host.to_string(),
+            BackendAddresses {
+                addrs: addrs.to_vec(),
+                resolved_at: Instant::now(),
+            },
+        );
+    }
+
+    /// The addresses of `host`: the cached ones while they are fresh,
+    /// the ones `lookup` returns otherwise.
+    async fn resolve<F, Fut>(&self, host: &str, lookup: F) -> std::io::Result<Vec<IpAddr>>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = std::io::Result<Vec<IpAddr>>>,
+    {
+        if let Some(addrs) = self.get(host) {
+            return Ok(addrs);
+        }
+        let addrs = lookup().await?;
+        if addrs.is_empty() {
+            return Err(std::io::Error::other("it did not resolve to any address"));
+        }
+        self.put(host, &addrs);
+        Ok(addrs)
+    }
+}
+
+/// The cache of the backend hosts the tun has resolved.
+static BACKEND_DNS: LazyLock<BackendDnsCache> =
+    LazyLock::new(|| BackendDnsCache::new(BACKEND_DNS_TTL));
+
+/// The addresses of `host`, from the resolver.
+async fn lookup_backend(host: &str) -> std::io::Result<Vec<IpAddr>> {
+    let addrs = tokio::net::lookup_host((host, 0)).await?;
+    Ok(addrs.map(|addr| addr.ip()).collect())
+}
+
+/// Try the addresses at the same time and keep the first that answers.
+///
+/// The first address is tried at once and the next ones join a
+/// quarter of a second later. The first connection that succeeds wins;
+/// the attempts that are still running are dropped, and with them
+/// their sockets.
+///
+/// Nagle's algorithm is turned off on the socket that wins: the tun
+/// relays small writes, and Nagle would hold them back until the
+/// peer's acknowledgement came back.
+async fn connect_backend(addrs: &[IpAddr], port: u16) -> std::io::Result<TcpStream> {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+
+    let mut attempts: FuturesUnordered<_> = addrs
+        .iter()
+        .enumerate()
+        .map(|(index, ip)| {
+            let addr = SocketAddr::new(*ip, port);
+            async move {
+                if index > 0 {
+                    tokio::time::sleep(BACKEND_DIAL_STAGGER * index as u32).await;
+                }
+                match TcpStream::connect(addr).await {
+                    Ok(stream) => Ok(stream),
+                    Err(e) => {
+                        debug!("tun: connect to {addr} failed: {e}");
+                        Err(e)
+                    }
+                }
+            }
+        })
+        .collect();
+
+    let mut last_err: Option<std::io::Error> = None;
+    loop {
+        let result = attempts.next().await;
+        let Some(result) = result else {
+            break;
+        };
+        match result {
+            Ok(stream) => {
+                attempts.clear();
+                if let Err(e) = stream.set_nodelay(true) {
+                    debug!("tun: could not turn Nagle off on the backend socket: {e}");
+                }
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("the backend has no address")))
 }
 
 /// Whether a failed QUIC attempt may fall back to the WebSocket/TCP
@@ -783,7 +948,9 @@ fn quic_failure_falls_back(error: &QuicConnectError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
 
     /// A gateway that cannot be **reached** may fall back to the
     /// unencrypted transport — that is the "the network blocks UDP"
@@ -844,6 +1011,90 @@ mod tests {
     fn the_server_address_without_port_is_refused() {
         assert!(parse_server("gateway.example.com").is_err());
         assert!(parse_server("gateway.example.com:not-a-port").is_err());
+    }
+
+    /// The backend's addresses are looked up once and then reused.
+    ///
+    /// Every request to a backend used to cost a DNS lookup of its
+    /// own. The cache keeps the addresses for its lifetime, and a
+    /// lookup that happens after the lifetime has passed resolves the
+    /// host again.
+    #[tokio::test]
+    async fn backend_dns_lookup_is_cached_within_ttl() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let lookup = move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)])
+            }
+        };
+
+        let cache = BackendDnsCache::new(Duration::from_secs(30));
+        let first = cache.resolve("backend.internal", &lookup).await.unwrap();
+        let second = cache.resolve("backend.internal", &lookup).await.unwrap();
+        assert_eq!(first, second, "the cached addresses must be the same");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the host must be looked up once within the TTL"
+        );
+
+        // The lifetime is over: the host is resolved again.
+        let cache = BackendDnsCache::new(Duration::from_millis(20));
+        cache.resolve("backend.internal", &lookup).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cache.resolve("backend.internal", &lookup).await.unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "the host must be looked up again once the TTL is over"
+        );
+    }
+
+    /// The dial path fills the cache: the next request to the same
+    /// backend does not look it up again.
+    #[tokio::test]
+    async fn the_dial_path_caches_the_backend_addresses() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // The cache starts empty for this host, so the entry below is
+        // the one the dial leaves.
+        BACKEND_DNS.hosts.lock().remove("127.0.0.1");
+
+        dial_target("127.0.0.1".to_string(), port).await.unwrap();
+
+        assert!(
+            BACKEND_DNS.get("127.0.0.1").is_some(),
+            "the dial must leave the backend's addresses in the cache"
+        );
+    }
+
+    /// The backend's addresses are tried at the same time, so a
+    /// backend that only answers on the second address is reached
+    /// without waiting for the first one to time out.
+    #[tokio::test]
+    async fn a_backend_behind_an_unreachable_address_is_still_reached() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // The first address is one nothing answers on. The second one
+        // is the backend.
+        let addrs = vec![
+            IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        ];
+        let stream = tokio::time::timeout(Duration::from_secs(5), connect_backend(&addrs, port))
+            .await
+            .expect("the backend must be reached without waiting for the first address")
+            .expect("the backend must answer");
+        assert_eq!(
+            stream.peer_addr().unwrap().port(),
+            port,
+            "the connection must be the one to the backend"
+        );
     }
 
     fn client_for(dir: &std::path::Path) -> TunnelClient {
