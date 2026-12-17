@@ -65,7 +65,21 @@ async fn quic_tunnel_supports_more_than_100_concurrent_streams() {
     extra.read_exact(&mut echoed).await.unwrap();
     assert_eq!(&echoed, b"ping", "the stream must carry the bytes");
 
-    assert_eq!(held.len(), 500, "the 500 streams must still be open");
+    // One of the 500 held streams still works: the streams that were
+    // open are not only open, they carry bytes.
+    let first = held.first_mut().expect("the streams must be held");
+    first
+        .write_all(&encode_connect("127.0.0.1", backend_port))
+        .await
+        .unwrap();
+    first.flush().await.unwrap();
+    let reply = read_crlf_line(first).await.unwrap();
+    assert_eq!(reply, "OK", "the tun must accept the target");
+    first.write_all(b"ping").await.unwrap();
+    first.flush().await.unwrap();
+    let mut echoed = [0u8; 4];
+    first.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"ping", "the held stream must carry the bytes");
 
     session.close();
     let outcome = tokio::time::timeout(DEADLINE, task)
