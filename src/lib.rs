@@ -99,10 +99,10 @@ pub use tunnel::quic::{
     certificate_dir, fingerprint, transport_config,
 };
 pub use tunnel::ws::{
-    TUNNEL_HOSTNAME_HEADER, TUNNEL_PID_HEADER, TUNNEL_VERSION_HEADER, WsRole, WsUpgradeRequest,
+    TUNNEL_HOSTNAME_HEADER, TUNNEL_PID_HEADER, TUNNEL_VERSION_HEADER, WsUpgradeRequest,
     YamuxStream, YamuxTunnel, bearer_token, build_ws_upgrade_request, compute_ws_accept,
     generate_ws_key, read_ws_accept_response, read_ws_upgrade_request, tunnel_over_websocket,
-    wrap_websocket, write_http_error, write_ws_accept_response,
+    write_http_error, write_ws_accept_response,
 };
 pub use tunnel::{
     AuthLine, TUNNEL_PROTOCOL_VERSION, TransportKind, TunnelByteStream, TunnelRole, TunnelStream,

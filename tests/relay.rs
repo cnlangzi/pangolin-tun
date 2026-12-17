@@ -8,7 +8,10 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{backend, connect_to, each_transport, echo_backend, open_stream, round_trip};
+use common::{
+    TRANSFER_DEADLINE, backend, connect_to, each_transport, each_transport_within, echo_backend,
+    full_duplex_echo_backend, full_duplex_transfer, open_stream, round_trip,
+};
 use pangolin_tun::read_crlf_line;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -224,6 +227,24 @@ async fn a_large_payload_survives_the_tunnel() {
             "the request must arrive intact over {}",
             wired.kind
         );
+
+        wired.outcome().await;
+    })
+    .await;
+}
+
+/// A full-duplex transfer of tens of megabytes does not deadlock.
+///
+/// The backend answers while it reads: a splice that reads one
+/// direction and writes the other fills both socket buffers and then
+/// waits for a peer that waits for it.
+#[tokio::test]
+async fn relay_full_duplex_large_transfer_does_not_deadlock() {
+    each_transport_within(TRANSFER_DEADLINE, |wired| async move {
+        let (port, _backend) = full_duplex_echo_backend().await;
+        let stream = connect_to(&wired.session, "127.0.0.1", port).await;
+
+        full_duplex_transfer(stream).await;
 
         wired.outcome().await;
     })
