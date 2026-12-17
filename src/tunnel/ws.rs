@@ -148,7 +148,9 @@ use sha1::{Digest, Sha1};
 /// traffic shape Pangolin sees. Defaults are mostly fine —
 /// `max_stream_count` is set explicitly so the limit is part
 /// of the code we own (not a yamux-default that could change
-/// between versions).
+/// between versions). It bounds the streams a session carries;
+/// the streams that arrive before anybody accepts them wait in
+/// the driver's own queue (see [`MAX_QUEUED_STREAMS`]).
 fn yamux_config() -> YamuxConfig {
     YamuxConfig {
         max_stream_count: 4096,
@@ -317,7 +319,8 @@ where
     // other callers.
     let bridge = tokio::spawn(async move {
         // Bridge the WebSocket and the duplex.
-        let bridge_fut = ws_bridge(stream, role, ws_side);
+        let (duplex_read, duplex_write) = tokio::io::split(ws_side);
+        let bridge_fut = ws_bridge(stream, role, duplex_read, duplex_write);
         // Drive the session.
         let driver_fut = session_driver(guard, open_rx, accept_rx);
         // Whichever finishes first cancels the other.
@@ -479,8 +482,11 @@ async fn session_driver(
 // WsBridge: ferries bytes between a WebSocket and a DuplexStream.
 // ---------------------------------------------------------------------------
 
-/// The largest WebSocket message the bridge accepts.
-const MAX_WS_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+/// The largest WebSocket frame the bridge accepts.
+///
+/// The limit is checked per frame, and the tunnel's frames are the
+/// bytes it carries.
+const MAX_WS_FRAME_SIZE: usize = 64 * 1024 * 1024;
 
 /// The size of the buffer the bridge reads the tunnel's bytes into.
 const BRIDGE_BUFFER_SIZE: usize = 64 * 1024;
@@ -509,8 +515,12 @@ fn ws_role(role: TunnelRole) -> fastwebsockets::Role {
 /// waits for a socket buffer to drain must not keep the other
 /// direction from being read — a bridge that waits in one direction
 /// waits in both, and the tunnel stalls with it.
-async fn ws_bridge<S>(stream: S, role: TunnelRole, duplex: tokio::io::DuplexStream)
-where
+async fn ws_bridge<S>(
+    stream: S,
+    role: TunnelRole,
+    duplex_read: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    duplex_write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (read_half, write_half) = tokio::io::split(stream);
@@ -522,16 +532,14 @@ where
     // the tunnel reads.
     reader.set_auto_pong(false);
     reader.set_auto_close(false);
-    reader.set_max_message_size(MAX_WS_MESSAGE_SIZE);
+    reader.set_max_message_size(MAX_WS_FRAME_SIZE);
 
     let writer = Arc::new(tokio::sync::Mutex::new(WebSocket::after_handshake(
         WriteSide { inner: write_half },
         role,
     )));
-    // Whether this side has sent the close frame already.
     let closed = Arc::new(AtomicBool::new(false));
 
-    let (duplex_read, duplex_write) = tokio::io::split(duplex);
     tokio::join!(
         pump_to_websocket(duplex_read, writer.clone(), closed.clone()),
         pump_from_websocket(reader, duplex_write, writer, closed),
@@ -562,7 +570,7 @@ async fn pump_to_websocket<S>(
             break;
         }
     }
-    close_websocket(&writer, &closed).await;
+    close_websocket(&writer, &closed, None).await;
 }
 
 /// The WebSocket's frames towards the tunnel's byte stream.
@@ -578,6 +586,7 @@ async fn pump_from_websocket<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let mut message = MessageKind::None;
     loop {
         let frame = match reader.read_frame().await {
             Ok(frame) => frame,
@@ -585,12 +594,37 @@ async fn pump_from_websocket<S>(
         };
         match frame.opcode {
             OpCode::Binary => {
+                message = if frame.fin {
+                    MessageKind::None
+                } else {
+                    MessageKind::Binary
+                };
                 if duplex.write_all(&frame.payload).await.is_err() {
                     break;
                 }
             }
+            OpCode::Continuation => {
+                // The fragments of a binary message carry the tunnel's
+                // bytes; the fragments of a text message carry
+                // something the tunnel does not speak.
+                if message == MessageKind::Binary && duplex.write_all(&frame.payload).await.is_err()
+                {
+                    break;
+                }
+                if frame.fin {
+                    message = MessageKind::None;
+                }
+            }
+            OpCode::Text => {
+                debug!("ws bridge: ignoring a text message");
+                message = if frame.fin {
+                    MessageKind::None
+                } else {
+                    MessageKind::Text
+                };
+            }
             OpCode::Close => {
-                close_websocket(&writer, &closed).await;
+                close_websocket(&writer, &closed, Some(frame.payload)).await;
                 break;
             }
             OpCode::Ping => {
@@ -600,31 +634,49 @@ async fn pump_from_websocket<S>(
                 }
             }
             OpCode::Pong => {}
-            other => {
-                debug!("ws bridge: ignoring opcode {other:?}");
-            }
         }
     }
     // The WebSocket is gone: the tunnel reads the end of the file.
     let _ = duplex.shutdown().await;
 }
 
+/// The kind of the message the peer is sending.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MessageKind {
+    /// No message is in progress.
+    None,
+    /// A binary message: its bytes are the tunnel's bytes.
+    Binary,
+    /// A text message: the tunnel carries bytes, so it has none.
+    Text,
+}
+
 /// Tell the peer that the tunnel is over.
 ///
+/// `echo` is the peer's close frame: the answer carries the status
+/// code the peer sent, so that it learns why the tunnel ended
+/// (RFC 6455 §5.5.1). Without it the peer reads "no status" — the
+/// code 1005 that means "the peer did not say".
+///
 /// Only the first close frame goes out: the side that sent one does
-/// not answer the peer's echo of it (RFC 6455 §5.5.1), and a second
-/// close frame on a connection that is going away turns the peer's
-/// teardown into a reset.
+/// not answer the peer's echo of it, and a second close frame on a
+/// connection that is going away turns the peer's teardown into a
+/// reset.
 async fn close_websocket<S>(
     writer: &Arc<tokio::sync::Mutex<WebSocket<WriteSide<S>>>>,
     closed: &AtomicBool,
+    echo: Option<Payload<'_>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     if closed.swap(true, Ordering::AcqRel) {
         return;
     }
-    let frame = Frame::new(true, OpCode::Close, None, Payload::Owned(Vec::new()));
+    let payload = match echo {
+        Some(payload) => payload,
+        None => Payload::Owned(Vec::new()),
+    };
+    let frame = Frame::new(true, OpCode::Close, None, payload);
     let _ = writer.lock().await.write_frame(frame).await;
 }
 
@@ -1073,6 +1125,96 @@ mod tests {
         let client_stream = client.open_stream().await.unwrap();
         let server_stream = server.accept_stream().await.unwrap().unwrap();
         (client_stream, server_stream)
+    }
+
+    /// A fragmented message is relayed whole.
+    ///
+    /// A peer that splits its messages into fragments sends the bytes
+    /// of the message in several frames. The bridge writes the bytes
+    /// of every one of them: a fragment that is dropped truncates the
+    /// tunnel's byte stream, and the peer waits for bytes that never
+    /// come.
+    #[tokio::test]
+    async fn a_fragmented_message_is_relayed_whole() {
+        let (ws_side, peer_side) = tokio::io::duplex(64 * 1024);
+        let (tunnel_side, mut tunnel_peer) = tokio::io::duplex(64 * 1024);
+        let (tunnel_read, tunnel_write) = tokio::io::split(tunnel_side);
+        let bridge = tokio::spawn(ws_bridge(
+            ws_side,
+            TunnelRole::Server,
+            tunnel_read,
+            tunnel_write,
+        ));
+
+        let mut peer =
+            fastwebsockets::WebSocket::after_handshake(peer_side, fastwebsockets::Role::Client);
+        peer.write_frame(Frame::new(
+            false,
+            OpCode::Binary,
+            None,
+            Payload::Owned(b"hello".to_vec()),
+        ))
+        .await
+        .unwrap();
+        peer.write_frame(Frame::new(
+            true,
+            OpCode::Continuation,
+            None,
+            Payload::Owned(b" world".to_vec()),
+        ))
+        .await
+        .unwrap();
+
+        let mut got = Vec::new();
+        let mut buf = [0u8; 64];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while got.len() < b"hello world".len() {
+                let n = tunnel_peer.read(&mut buf).await.unwrap();
+                assert!(n > 0, "the message must arrive whole");
+                got.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .expect("the whole message must arrive");
+        assert_eq!(got, b"hello world");
+
+        bridge.abort();
+    }
+
+    /// The close echo carries the status code the peer sent.
+    ///
+    /// The peer learns why the tunnel ended from the echo: a close
+    /// frame without a status says "the peer did not say" — the code
+    /// 1005.
+    #[tokio::test]
+    async fn the_close_echo_carries_the_status_code() {
+        let (ws_side, peer_side) = tokio::io::duplex(64 * 1024);
+        let (tunnel_side, _tunnel_peer) = tokio::io::duplex(64 * 1024);
+        let (tunnel_read, tunnel_write) = tokio::io::split(tunnel_side);
+        let bridge = tokio::spawn(ws_bridge(
+            ws_side,
+            TunnelRole::Server,
+            tunnel_read,
+            tunnel_write,
+        ));
+
+        let mut peer =
+            fastwebsockets::WebSocket::after_handshake(peer_side, fastwebsockets::Role::Client);
+        // 1000, normal closure.
+        peer.write_frame(Frame::new(
+            true,
+            OpCode::Close,
+            None,
+            Payload::Owned(vec![0x03, 0xe8]),
+        ))
+        .await
+        .unwrap();
+
+        let echo = peer.read_frame().await.unwrap();
+        assert_eq!(echo.opcode, OpCode::Close);
+        assert_eq!(&echo.payload[..], &[0x03, 0xe8]);
+
+        bridge.abort();
     }
 
     /// A burst of streams is not dropped.

@@ -6,8 +6,7 @@
 //!                 raw HTTP/1.1 bytes (or WS frame bytes)
 //!                           │
 //!                           ▼
-//!                  tokio::io::copy_bidirectional      ← HTTP path
-//!                  hand-written half-close pump       ← WS relay
+//!                tokio::io::copy_bidirectional_with_sizes  ← both paths
 //!                           │
 //!                           ▼
 //!                 yamux::Stream (one per request/conn)
@@ -63,16 +62,17 @@
 //!   5xx to the client.
 //! * A refused tunnel answers `ERR <reason>` on the stream and
 //!   closes it; the gateway turns that into a 502 for the client.
-//! * WS relay half-close: when one side sends EOF, the
-//!   half-close pump shuts down that direction of the *other*
-//!   leg and continues forwarding bytes for the still-open
-//!   direction.
+//! * Relay half-close: when one side sends EOF, the relay shuts
+//!   down that direction of the *other* leg and continues
+//!   forwarding bytes for the still-open direction.
 
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io::{Error, ErrorKind};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::error::{Error as TunnelError, Result};
 
@@ -574,7 +574,9 @@ where
 /// The size of the buffer each direction of the relay copies into.
 ///
 /// The buffer is what a direction holds while the other one waits for
-/// the peer: a small buffer turns a slow peer into a stall.
+/// the peer, so it decides how many bytes a direction moves per round
+/// trip. The relay's stall came from copying the two directions one
+/// after the other, not from this size.
 const RELAY_BUFFER_SIZE: usize = 64 * 1024;
 
 /// Copy bytes in both directions.
@@ -588,7 +590,10 @@ const RELAY_BUFFER_SIZE: usize = 64 * 1024;
 /// the other side is shut down; the other direction keeps running.
 /// That is what makes a long-lived response survive the end of the
 /// request: the tun shuts the backend socket's write side down when
-/// the gateway's direction ends and keeps reading the response.
+/// the gateway's direction ends and keeps reading the response. The
+/// half-close itself is best effort — a peer that is already gone
+/// cannot be shut down, and that must not cost the direction that is
+/// still running its bytes.
 ///
 /// A plain "copy until both sides are done" would tear the whole
 /// connection down as soon as one side finished — killing a response
@@ -604,7 +609,15 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    match tokio::io::copy_bidirectional_with_sizes(a, b, RELAY_BUFFER_SIZE, RELAY_BUFFER_SIZE).await
+    let mut a = BestEffortShutdown { inner: a };
+    let mut b = BestEffortShutdown { inner: b };
+    match tokio::io::copy_bidirectional_with_sizes(
+        &mut a,
+        &mut b,
+        RELAY_BUFFER_SIZE,
+        RELAY_BUFFER_SIZE,
+    )
+    .await
     {
         Ok(_) => Ok(()),
         Err(e) => {
@@ -613,6 +626,47 @@ where
             let _ = a.shutdown().await;
             let _ = b.shutdown().await;
             Err(TunnelError::Io(e))
+        }
+    }
+}
+
+/// A stream whose half-close is best effort.
+///
+/// `copy_bidirectional` ends the whole relay when the half-close of a
+/// finished direction fails. A peer that is already gone makes that
+/// half-close fail — and the direction that is still running still
+/// has bytes to deliver.
+struct BestEffortShutdown<W> {
+    inner: W,
+}
+
+impl<W: AsyncRead + Unpin> AsyncRead for BestEffortShutdown<W> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for BestEffortShutdown<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match Pin::new(&mut self.get_mut().inner).poll_shutdown(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(_) => Poll::Ready(Ok(())),
         }
     }
 }
@@ -676,6 +730,8 @@ async fn refuse<S: TunnelByteStream>(stream: &mut S, reason: &str) -> Result<()>
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     // -------------------------------------------------------------------
@@ -1278,6 +1334,92 @@ mod tests {
         ) -> std::task::Poll<std::io::Result<()>> {
             std::task::Poll::Ready(Ok(()))
         }
+    }
+
+    /// A stream that carries the bytes and cannot be half-closed.
+    ///
+    /// The peer of the half-close is already gone, so the half-close
+    /// cannot be carried out — but the bytes that are still on their
+    /// way must still arrive.
+    struct FailingShutdownStream {
+        stream: tokio::io::DuplexStream,
+    }
+
+    impl AsyncRead for FailingShutdownStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for FailingShutdownStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(Error::new(
+                ErrorKind::BrokenPipe,
+                "the half-close failed",
+            )))
+        }
+    }
+
+    /// A failed half-close does not end the relay.
+    ///
+    /// The direction that is finished cannot be shut down — its peer
+    /// is gone — but the direction that is still running has bytes
+    /// left to deliver, and a relay that stops there loses them.
+    #[tokio::test]
+    async fn a_failed_half_close_does_not_end_the_relay() {
+        let (mut a, mut a_peer) = tokio::io::duplex(64);
+        let (b, b_peer) = tokio::io::duplex(64);
+        let mut b = FailingShutdownStream { stream: b };
+        let (mut b_read, mut b_write) = tokio::io::split(b_peer);
+
+        let relay = tokio::spawn(async move { relay_bidirectional(&mut a, &mut b).await });
+
+        // The request ends: the gateway half-closes.
+        a_peer.write_all(b"ping").await.unwrap();
+        a_peer.shutdown().await.unwrap();
+
+        // The backend answers.
+        let mut request = vec![0u8; 4];
+        b_read.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"ping");
+        b_write.write_all(b"pong").await.unwrap();
+        b_write.shutdown().await.unwrap();
+
+        // The answer arrives.
+        let mut answer = vec![0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), a_peer.read_exact(&mut answer))
+            .await
+            .expect("the answer must arrive")
+            .expect("read the answer");
+        assert_eq!(&answer, b"pong");
+
+        tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("the relay must end")
+            .expect("the relay must not panic")
+            .expect("the relay must not fail");
     }
 
     /// A stream that takes every byte and hands none of them on: the
