@@ -36,6 +36,14 @@ no longer cross the network in cleartext.
   otherwise hang the session forever.
 - The transport keeps the connection warm with a keep-alive every 10 seconds
   and closes it after 30 seconds of silence.
+- A session carries up to **4096** bidirectional streams at the same time: one
+  per request, and a request may be a long-lived one. The limit is the one the
+  receiving end advertises, so the smaller of the two ends' limits applies.
+- The flow-control windows are sized for a 100 ms round trip: 32 MiB for the
+  connection in either direction, and 8 MiB for a single stream. The
+  connection window holds the bytes that are in flight over one round trip;
+  the stream window is a quarter of it, because a window one stream could
+  fill would let a single request take the whole connection.
 
 ## WebSocket over TCP
 
@@ -79,6 +87,11 @@ stripped, so a value can never terminate its own line and inject a header.
 The WebSocket carries a **yamux** session: the client runs the yamux client,
 the gateway runs the yamux server. The gateway opens a yamux stream per
 request; the client accepts them.
+
+A yamux stream opens with a window of 256 KiB and grows it with window-update
+frames, up to **4 MiB**. The window is the bandwidth-delay product of the
+stream: at a 100 ms round trip, 4 MiB carries about 40 MB/s. The grant is the
+one the receiving end allows, so the smaller of the two ends' windows applies.
 
 ## The streams of a session
 

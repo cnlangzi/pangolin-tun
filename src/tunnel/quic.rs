@@ -53,6 +53,47 @@ pub const QUIC_CERT_FILE: &str = "quic-cert.pem";
 /// The name of the gateway's certificate key file.
 pub const QUIC_KEY_FILE: &str = "quic-key.pem";
 
+/// How many bidirectional streams the peer may have open at the same
+/// time.
+///
+/// A session carries one stream per request, and a request may be a
+/// long-lived one — an event subscription or a WebSocket. The limit
+/// is what bounds the number of those a single tun can serve, so it
+/// has to sit well above the number of concurrent clients a service
+/// behind the tunnel has.
+///
+/// The library default is 100. A hundred long-lived requests exhaust
+/// it: the next stream waits for another one to be closed, and the
+/// request that waited sees a 502 once the connect timeout is over.
+pub const MAX_CONCURRENT_BIDI_STREAMS: u32 = 4096;
+
+/// The connection-level send window, in bytes.
+///
+/// The window is the bandwidth-delay product: it holds the bytes that
+/// are in flight over one round trip. At the 100 ms round trip a tun
+/// sees across the internet, 32 MiB carries about 320 MB/s — well
+/// above what a single tunnel needs, and three times the 10 MB the
+/// library defaults to.
+pub const SEND_WINDOW: u64 = 32 * 1024 * 1024;
+
+/// The connection-level receive window, in bytes.
+///
+/// The window bounds what the peer may have in flight towards the
+/// tun, and with it the memory a session can hold. It matches
+/// [`SEND_WINDOW`], so neither direction is the one that throttles the
+/// tunnel.
+pub const RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
+
+/// The per-stream receive window, in bytes.
+///
+/// The window bounds what the peer may have in flight on one stream.
+/// It is a quarter of [`RECEIVE_WINDOW`] on purpose: a window a single
+/// stream could fill would let one request take the whole connection,
+/// and the other requests would wait for it. At the same 100 ms round
+/// trip, 8 MiB carries about 80 MB/s — enough for a bulk transfer, and
+/// well above the 1.25 MB the library defaults to.
+pub const STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Certificate
 // ---------------------------------------------------------------------------
@@ -745,6 +786,15 @@ fn bind_address(target: SocketAddr) -> SocketAddr {
 ///
 /// The idle timeout is still what notices a peer that disappeared:
 /// the keep-alive PINGs go unanswered and the connection times out.
+///
+/// The stream limit and the flow-control windows are the ones the
+/// tunnel needs rather than the ones a general-purpose QUIC
+/// application needs: a session carries one stream per request, and
+/// a request may be a long-lived one. See [`MAX_CONCURRENT_BIDI_STREAMS`],
+/// [`SEND_WINDOW`], [`RECEIVE_WINDOW`] and [`STREAM_RECEIVE_WINDOW`].
+///
+/// Both ends of a session use this configuration, so the settings
+/// apply whichever side opens the streams.
 pub fn transport_config() -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
@@ -752,6 +802,10 @@ pub fn transport_config() -> quinn::TransportConfig {
         quinn::IdleTimeout::try_from(std::time::Duration::from_secs(30))
             .unwrap_or(quinn::IdleTimeout::try_from(std::time::Duration::from_secs(10)).unwrap()),
     ));
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(MAX_CONCURRENT_BIDI_STREAMS));
+    transport.send_window(SEND_WINDOW);
+    transport.receive_window(quinn::VarInt::from_u32(RECEIVE_WINDOW));
+    transport.stream_receive_window(quinn::VarInt::from_u32(STREAM_RECEIVE_WINDOW));
     transport
 }
 

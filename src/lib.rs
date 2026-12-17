@@ -94,15 +94,16 @@ pub use error::{Error, Result};
 pub use settings::{TransportSelector, TunSettings};
 pub use tunnel::pin::{PinState, PinStore, PinVerdict, PinningVerifier};
 pub use tunnel::quic::{
-    QUIC_CERT_FILE, QUIC_KEY_FILE, QuicBiStream, QuicCert, QuicClientTransport, QuicConnectError,
-    QuicHandshake, QuicServerTransport, TUNNEL_ALPN, bind_endpoint, bind_endpoint_with_socket,
+    MAX_CONCURRENT_BIDI_STREAMS, QUIC_CERT_FILE, QUIC_KEY_FILE, QuicBiStream, QuicCert,
+    QuicClientTransport, QuicConnectError, QuicHandshake, QuicServerTransport, RECEIVE_WINDOW,
+    SEND_WINDOW, STREAM_RECEIVE_WINDOW, TUNNEL_ALPN, bind_endpoint, bind_endpoint_with_socket,
     certificate_dir, fingerprint, transport_config,
 };
 pub use tunnel::ws::{
     TUNNEL_HOSTNAME_HEADER, TUNNEL_PID_HEADER, TUNNEL_VERSION_HEADER, WsUpgradeRequest,
-    YamuxStream, YamuxTunnel, bearer_token, build_ws_upgrade_request, compute_ws_accept,
-    generate_ws_key, read_ws_accept_response, read_ws_upgrade_request, tunnel_over_websocket,
-    write_http_error, write_ws_accept_response,
+    YAMUX_MAX_STREAM_WINDOW_SIZE, YamuxStream, YamuxTunnel, bearer_token, build_ws_upgrade_request,
+    compute_ws_accept, generate_ws_key, read_ws_accept_response, read_ws_upgrade_request,
+    tunnel_over_websocket, write_http_error, write_ws_accept_response,
 };
 pub use tunnel::{
     AuthLine, TUNNEL_PROTOCOL_VERSION, TransportKind, TunnelByteStream, TunnelRole, TunnelStream,

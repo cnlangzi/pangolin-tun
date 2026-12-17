@@ -10,6 +10,7 @@ use pangolin_tun::{
     // The client's own surface.
     AuthLine,
     Error,
+    MAX_CONCURRENT_BIDI_STREAMS, // The QUIC stream limit.
     PinState,
     // The pin store.
     PinStore,
@@ -22,7 +23,10 @@ use pangolin_tun::{
     QuicClientTransport,
     QuicConnectError,
     QuicServerTransport,
+    RECEIVE_WINDOW, // The connection-level receive window.
     Result,
+    SEND_WINDOW,           // The connection-level send window.
+    STREAM_RECEIVE_WINDOW, // The per-stream receive window.
     SessionOutcome,
     TUNNEL_ALPN,
     TUNNEL_HOSTNAME_HEADER,
@@ -39,9 +43,11 @@ use pangolin_tun::{
     TunnelStream,
     TunnelTransport,
     WsUpgradeRequest,
+    YAMUX_MAX_STREAM_WINDOW_SIZE, // The yamux stream window.
     // The re-exports the gateway uses.
     YamuxStream,
     YamuxTunnel,
+
     // The WebSocket/TCP transport.
     bearer_token,
     // The QUIC transports.
