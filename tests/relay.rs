@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{
     TRANSFER_DEADLINE, backend, connect_to, each_transport, each_transport_within, echo_backend,
-    full_duplex_transfer, open_stream, round_trip,
+    full_duplex_echo_backend, full_duplex_transfer, open_stream, round_trip,
 };
 use pangolin_tun::read_crlf_line;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -241,12 +241,10 @@ async fn a_large_payload_survives_the_tunnel() {
 #[tokio::test]
 async fn relay_full_duplex_large_transfer_does_not_deadlock() {
     each_transport_within(TRANSFER_DEADLINE, |wired| async move {
-        let started = std::time::Instant::now();
-        let (port, _backend) = echo_backend().await;
+        let (port, _backend) = full_duplex_echo_backend().await;
         let stream = connect_to(&wired.session, "127.0.0.1", port).await;
 
         full_duplex_transfer(stream).await;
-        eprintln!("TIMING {} transfer took {:?}", wired.kind, started.elapsed());
 
         wired.outcome().await;
     })

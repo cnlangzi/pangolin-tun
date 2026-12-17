@@ -5,7 +5,7 @@ mod common;
 
 use common::{
     AuthReply, DEADLINE, Gateway, QuicMode, TRANSFER_DEADLINE, UpgradeReply, client, client_at,
-    connect_to, echo_backend, full_duplex_transfer, round_trip,
+    connect_to, echo_backend, full_duplex_echo_backend, full_duplex_transfer, round_trip,
 };
 use pangolin_tun::{
     Error, SessionOutcome, TransportKind, TransportSelector, encode_connect, read_crlf_line,
@@ -167,7 +167,7 @@ async fn ws_fallback_burst_of_streams_is_not_dropped() {
 #[tokio::test]
 async fn ws_fallback_full_duplex_does_not_stall() {
     let gateway = Gateway::bind(QuicMode::Serve, AuthReply::Accept, UpgradeReply::Accept).await;
-    let (backend_port, _backend) = echo_backend().await;
+    let (backend_port, _backend) = full_duplex_echo_backend().await;
     let dir = tempfile::tempdir().unwrap();
     let client = client(dir.path(), &gateway, TransportSelector::Tcp);
 

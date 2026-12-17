@@ -528,11 +528,13 @@ where
         WriteSide { inner: write_half },
         role,
     )));
+    // Whether this side has sent the close frame already.
+    let closed = Arc::new(AtomicBool::new(false));
 
     let (duplex_read, duplex_write) = tokio::io::split(duplex);
     tokio::join!(
-        pump_to_websocket(duplex_read, writer.clone()),
-        pump_from_websocket(reader, duplex_write, writer),
+        pump_to_websocket(duplex_read, writer.clone(), closed.clone()),
+        pump_from_websocket(reader, duplex_write, writer, closed),
     );
 }
 
@@ -544,6 +546,7 @@ where
 async fn pump_to_websocket<S>(
     mut duplex: tokio::io::ReadHalf<tokio::io::DuplexStream>,
     writer: Arc<tokio::sync::Mutex<WebSocket<WriteSide<S>>>>,
+    closed: Arc<AtomicBool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -559,7 +562,7 @@ async fn pump_to_websocket<S>(
             break;
         }
     }
-    close_websocket(&writer).await;
+    close_websocket(&writer, &closed).await;
 }
 
 /// The WebSocket's frames towards the tunnel's byte stream.
@@ -571,6 +574,7 @@ async fn pump_from_websocket<S>(
     mut reader: WebSocket<ReadSide<S>>,
     mut duplex: tokio::io::WriteHalf<tokio::io::DuplexStream>,
     writer: Arc<tokio::sync::Mutex<WebSocket<WriteSide<S>>>>,
+    closed: Arc<AtomicBool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -586,7 +590,7 @@ async fn pump_from_websocket<S>(
                 }
             }
             OpCode::Close => {
-                close_websocket(&writer).await;
+                close_websocket(&writer, &closed).await;
                 break;
             }
             OpCode::Ping => {
@@ -606,10 +610,20 @@ async fn pump_from_websocket<S>(
 }
 
 /// Tell the peer that the tunnel is over.
-async fn close_websocket<S>(writer: &Arc<tokio::sync::Mutex<WebSocket<WriteSide<S>>>>)
-where
+///
+/// Only the first close frame goes out: the side that sent one does
+/// not answer the peer's echo of it (RFC 6455 §5.5.1), and a second
+/// close frame on a connection that is going away turns the peer's
+/// teardown into a reset.
+async fn close_websocket<S>(
+    writer: &Arc<tokio::sync::Mutex<WebSocket<WriteSide<S>>>>,
+    closed: &AtomicBool,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    if closed.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let frame = Frame::new(true, OpCode::Close, None, Payload::Owned(Vec::new()));
     let _ = writer.lock().await.write_frame(frame).await;
 }

@@ -766,6 +766,46 @@ pub async fn echo_backend() -> (u16, tokio::task::JoinHandle<()>) {
     .await
 }
 
+/// A backend that echoes every byte it receives, **reading and
+/// writing at the same time**.
+///
+/// The two directions are independent: the reader takes what arrives
+/// and hands it to the writer, and neither waits for the other. A
+/// backend that answers only after it has read everything — or that
+/// waits for its answer to be taken before it reads again — stops
+/// reading as soon as its peer stops reading, and the two wait for
+/// each other.
+pub async fn full_duplex_echo_backend() -> (u16, tokio::task::JoinHandle<()>) {
+    backend(|stream| async move {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        // The channel is unbounded on purpose: the reader must never
+        // wait for the writer, or the backend stops reading and the
+        // peer stops writing.
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let writing = tokio::spawn(async move {
+            while let Some(chunk) = rx.recv().await {
+                if writer.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                let _ = writer.flush().await;
+            }
+        });
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            if tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+        drop(tx);
+        let _ = writing.await;
+    })
+    .await
+}
+
 /// A tun client for `address`, with its state files in `dir`.
 pub fn client_at(dir: &Path, address: &str, transport: TransportSelector) -> TunnelClient {
     let settings = TunSettings {
@@ -883,12 +923,8 @@ pub async fn full_duplex_transfer(stream: TunnelStream) {
                 .await
                 .expect("write the request");
             sent += n;
-            if sent % (8 * 1024 * 1024) == 0 {
-                eprintln!("PROGRESS sent={sent}");
-            }
         }
         writer.flush().await.expect("flush the request");
-        eprintln!("PROGRESS sent done");
     });
 
     let mut received = 0;
@@ -901,11 +937,7 @@ pub async fn full_duplex_transfer(stream: TunnelStream) {
             "the answer must be the bytes that were sent"
         );
         received += n;
-        if received % (8 * 1024 * 1024) < n {
-            eprintln!("PROGRESS received={received}");
-        }
     }
-    eprintln!("PROGRESS received done");
 
     sending.await.expect("the writer must not panic");
 }
