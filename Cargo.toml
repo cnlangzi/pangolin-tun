@@ -1,12 +1,12 @@
 [package]
-name = "pangolin-tun"
+name = "kyno-tun"
 version = "0.5.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
-description = "Pangolin tunnel protocol and client: QUIC, with a WebSocket/TCP fallback"
-repository = "https://github.com/cnlangzi/pangolin-tun"
-documentation = "https://docs.rs/pangolin-tun"
+description = "Kyno tunnel protocol and client: QUIC, with a WebSocket/TCP fallback"
+repository = "https://github.com/kynocdn/kynotun"
+documentation = "https://docs.rs/kyno-tun"
 readme = "README.md"
 keywords = ["tunnel", "quic", "proxy", "networking", "websocket"]
 categories = ["network-programming"]

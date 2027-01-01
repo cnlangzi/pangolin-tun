@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use pangolin_tun::{
+use kyno_tun::{
     AuthLine, QuicCert, QuicServerTransport, Result, SessionOutcome, TUNNEL_PROTOCOL_VERSION,
     TransportKind, TransportSelector, TunSettings, TunnelClient, TunnelRole, TunnelStream,
     TunnelTransport, WsUpgradeRequest, YamuxTunnel, bind_endpoint, decode_auth, encode_auth_reply,
@@ -585,19 +585,19 @@ fn bind_foreign_endpoint(addr: SocketAddr, cert: &QuicCert) -> Result<quinn::End
         .clone();
     let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| pangolin_tun::Error::Invalid(format!("tls protocol versions: {e}")))?
+        .map_err(|e| kyno_tun::Error::Invalid(format!("tls protocol versions: {e}")))?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
         .map_err(|e| {
-            pangolin_tun::Error::Invalid(format!("the tunnel certificate is not usable: {e}"))
+            kyno_tun::Error::Invalid(format!("the tunnel certificate is not usable: {e}"))
         })?;
     server_config.alpn_protocols = vec![b"not-a-tunnel/1".to_vec()];
     let quic_config = quinn::crypto::rustls::QuicServerConfig::try_from(server_config)
-        .map_err(|e| pangolin_tun::Error::Invalid(format!("quic server config: {e}")))?;
+        .map_err(|e| kyno_tun::Error::Invalid(format!("quic server config: {e}")))?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic_config));
     config.transport_config(Arc::new(transport_config()));
     quinn::Endpoint::server(config, addr).map_err(|e| {
-        pangolin_tun::Error::Io(std::io::Error::other(format!(
+        kyno_tun::Error::Io(std::io::Error::other(format!(
             "bind the quic endpoint: {e}"
         )))
     })

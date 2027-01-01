@@ -6,7 +6,7 @@ use common::{
     AuthReply, DEADLINE, Gateway, QuicMode, UpgradeReply, client, connect_to, echo_backend,
     round_trip,
 };
-use pangolin_tun::{SessionOutcome, TransportKind, TransportSelector};
+use kyno_tun::{SessionOutcome, TransportKind, TransportSelector};
 
 /// The client's session relays the gateway's bytes to the backend and
 /// back.

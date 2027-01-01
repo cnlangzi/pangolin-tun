@@ -10,7 +10,7 @@ mod common;
 use common::{
     AuthReply, DEADLINE, Gateway, LONG_DEADLINE, NAME, QuicMode, TOKEN, UpgradeReply, client,
 };
-use pangolin_tun::{
+use kyno_tun::{
     Error, SessionOutcome, TUNNEL_HOSTNAME_HEADER, TUNNEL_NONCE_HEADER, TUNNEL_PID_HEADER,
     TUNNEL_PROOF_HEADER, TUNNEL_PROTOCOL_VERSION, TUNNEL_TS_HEADER, TUNNEL_VERSION_HEADER,
     TransportKind, TransportSelector, TunSettings, TunnelClient, protocol_version_mismatch,

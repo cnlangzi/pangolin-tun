@@ -1,6 +1,6 @@
 # The tunnel protocol
 
-The wire contract between a Pangolin gateway and a tunnel client. It is
+The wire contract between a Kyno gateway and a tunnel client. It is
 deliberately small: a tunnel stream carries one instruction, one answer and
 then nothing but bytes.
 

@@ -14,7 +14,7 @@ use common::{
     AuthReply, DEADLINE, LONG_DEADLINE, QuicMode, UpgradeReply, backend, client_at, connect_to,
     each_transport, echo_backend, round_trip,
 };
-use pangolin_tun::{TransportKind, TransportSelector};
+use kyno_tun::{TransportKind, TransportSelector};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 

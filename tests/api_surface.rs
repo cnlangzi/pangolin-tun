@@ -6,7 +6,7 @@
 
 #![allow(unused_imports)]
 
-use pangolin_tun::{
+use kyno_tun::{
     // The client's own surface.
     AuthLine,
     Error,
@@ -98,7 +98,7 @@ use pangolin_tun::{
 /// presented, next to the "newly pinned" flag.
 #[test]
 fn the_quic_handshake_carries_the_presented_fingerprint() {
-    let handshake = pangolin_tun::QuicHandshake {
+    let handshake = kyno_tun::QuicHandshake {
         fingerprint: "aa".into(),
         newly_pinned: true,
     };

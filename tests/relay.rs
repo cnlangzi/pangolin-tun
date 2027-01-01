@@ -12,7 +12,7 @@ use common::{
     TRANSFER_DEADLINE, backend, connect_to, each_transport, each_transport_within, echo_backend,
     full_duplex_echo_backend, full_duplex_transfer, open_stream, round_trip,
 };
-use pangolin_tun::read_crlf_line;
+use kyno_tun::read_crlf_line;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 

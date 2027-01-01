@@ -292,7 +292,7 @@ impl TunnelClient {
     /// signal:
     ///
     /// ```no_run
-    /// # use pangolin_tun::TunnelClient;
+    /// # use kyno_tun::TunnelClient;
     /// # async fn run(client: TunnelClient) {
     /// let (_shutdown, mut stopped) = tokio::sync::watch::channel(false);
     /// tokio::select! {

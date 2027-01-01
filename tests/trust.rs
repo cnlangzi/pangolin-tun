@@ -6,7 +6,7 @@
 mod common;
 
 use common::{AuthReply, DEADLINE, Gateway, QuicMode, UpgradeReply, client, outcome_transport};
-use pangolin_tun::{
+use kyno_tun::{
     Error, PinStore, QuicCert, QuicClientTransport, SessionOutcome, TransportKind,
     TransportSelector,
 };

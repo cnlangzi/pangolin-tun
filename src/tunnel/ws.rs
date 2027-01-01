@@ -156,7 +156,7 @@ use sha1::{Digest, Sha1};
 pub const YAMUX_MAX_STREAM_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
 
 /// yamux session config tuned for the HTTP-reverse-proxy
-/// traffic shape Pangolin sees. Defaults are mostly fine —
+/// traffic shape Kyno sees. Defaults are mostly fine —
 /// `max_stream_count` is set explicitly so the limit is part
 /// of the code we own (not a yamux-default that could change
 /// between versions). It bounds the streams a session carries;

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::DEADLINE;
-use pangolin_tun::{
+use kyno_tun::{
     Error, PinStore, QuicBiStream, QuicCert, QuicClientTransport, TunnelTransport, bind_endpoint,
     bind_endpoint_with_socket,
 };
@@ -233,9 +233,9 @@ async fn wait_for(within: Duration, mut ready: impl FnMut() -> bool) -> bool {
 /// the source port. The crate's own client picks its own.
 #[cfg(target_os = "linux")]
 fn client_endpoint(source: SocketAddr, pins: &PinStore) -> quinn::Endpoint {
-    use pangolin_tun::{PinState, PinningVerifier, TUNNEL_ALPN, transport_config};
+    use kyno_tun::{PinState, PinningVerifier, TUNNEL_ALPN, transport_config};
 
-    pangolin_tun::install_crypto_provider();
+    kyno_tun::install_crypto_provider();
     let state = Arc::new(PinState::default());
     let verifier = PinningVerifier::new(pins.pins(), state.clone(), pins.path().to_path_buf());
     let provider = rustls::crypto::CryptoProvider::get_default()

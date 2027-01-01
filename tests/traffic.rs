@@ -15,7 +15,7 @@ use tokio::sync::{Notify, mpsc};
 /// A GET without a body — the request a health check sends.
 const GET: &[u8] = b"GET /healthz?verbose=1 HTTP/1.1\r\n\
 Host: backend.internal\r\n\
-User-Agent: pangolin-tun-test\r\n\
+User-Agent: kyno-tun-test\r\n\
 \r\n";
 
 /// A full HTTP/1.1 request reaches the backend byte-exact, and the
