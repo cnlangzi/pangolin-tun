@@ -2,8 +2,8 @@
 //!
 //! QUIC carries one connection per tun and one bidirectional stream per
 //! request. It removes the nested-TCP penalty of the WebSocket
-//! fallback and encrypts the tunnel by default — the bearer token and
-//! the operator's traffic no longer cross the network in cleartext.
+//! fallback and encrypts the tunnel by default — the tun's handshake
+//! and the operator's traffic do not cross the network in cleartext.
 //!
 //! # Trust model
 //!
@@ -18,12 +18,12 @@
 //!
 //! # Authentication
 //!
-//! QUIC has no upgrade request to carry the tun's token in, so the tun
+//! QUIC has no upgrade request to carry the tun's proof in, so the tun
 //! opens a **control stream** right after the handshake and writes
-//! `AUTH <token> <name> <protocol-version>`, followed by the optional
-//! `pid=` and `hostname=` diagnostics. The gateway validates the token
-//! against the `tun` table before it opens any request stream on that
-//! connection.
+//! `AUTH <proof> <name> <protocol-version> ts=<ts> nonce=<nonce>`,
+//! followed by the optional `pid=` and `hostname=` diagnostics. The
+//! gateway verifies the proof against the `tun` table before it opens
+//! any request stream on that connection.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -353,8 +353,8 @@ impl AsyncWrite for QuicBiStream {
 /// The distinction matters to the tun: a gateway that cannot be
 /// **reached** lets it fall back to the WebSocket/TCP transport, a
 /// gateway that cannot be **trusted** does not — the fallback is
-/// unencrypted, so falling back would hand the bearer token to
-/// whoever is presenting the wrong certificate.
+/// unencrypted, so falling back would hand the relayed traffic and a
+/// session credential to whoever is presenting the wrong certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuicConnectError {
     /// The gateway could not be reached: UDP blocked, the address is
@@ -363,14 +363,15 @@ pub enum QuicConnectError {
     Unreachable(String),
     /// The gateway's certificate is not the one this tun pinned. The
     /// tun MUST NOT fall back: the fallback is unencrypted, so it
-    /// would hand the bearer token to whoever is presenting the
-    /// wrong certificate.
+    /// would hand the relayed traffic and a session credential to
+    /// whoever is presenting the wrong certificate.
     Untrusted(String),
-    /// The gateway refused the session — a bad token, a protocol
-    /// version mismatch, a peer that answered QUIC but refused our
-    /// protocol — or the session did not come up after the
-    /// handshake. The tun MUST NOT fall back either: the gateway was
-    /// reached, and the fallback carries the same token in cleartext.
+    /// The gateway refused the session — a proof that did not verify,
+    /// a protocol version mismatch, a peer that answered QUIC but
+    /// refused our protocol — or the session did not come up after
+    /// the handshake. The tun MUST NOT fall back either: the gateway
+    /// was reached, and the fallback would carry the relayed traffic
+    /// and a session credential in cleartext for no gain.
     Refused(String),
     /// The certificate was accepted but the pin could not be
     /// recorded, so the trust could not be established for the next
@@ -436,8 +437,8 @@ fn is_crypto_error_code(code: impl Into<u64>) -> bool {
 /// The question is not whether the peer answered at all, but whether
 /// it answered **our protocol**. A peer that refused our protocol is
 /// refused in turn: the WebSocket/TCP fallback is unencrypted, so
-/// falling back would hand the bearer token to a host that just
-/// proved it is not a tunnel gateway.
+/// falling back would hand the relayed traffic and a session
+/// credential to a host that just proved it is not a tunnel gateway.
 ///
 /// Everything else stays `Unreachable` — a wrong address, a blocked
 /// UDP path and a handshake that timed out are the documented reasons

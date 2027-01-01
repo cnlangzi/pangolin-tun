@@ -37,10 +37,18 @@
 //!
 //! A failure that is **not** "the gateway could not be reached" never
 //! falls back: the fallback is unencrypted, so it would hand the
-//! bearer token to whoever is presenting the wrong certificate, or
-//! carry a token the gateway already refused.
+//! relayed traffic and a session credential to whoever is presenting
+//! the wrong certificate, or to a gateway that already refused.
+//!
+//! ## Authentication
+//!
+//! The client never sends its token. Every connection attempt carries
+//! a fresh **proof of possession** — `HMAC-SHA256(token, ts || nonce)`
+//! over a `(ts, nonce)` pair drawn for that attempt — so a QUIC attempt
+//! that falls back to TCP sends a different proof.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock};
@@ -57,13 +65,14 @@ use crate::settings::{TransportSelector, TunSettings};
 use crate::tunnel::pin::PinStore;
 use crate::tunnel::quic::{QuicClientTransport, QuicConnectError, QuicHandshake};
 use crate::tunnel::ws::{
-    TUNNEL_HOSTNAME_HEADER, TUNNEL_PID_HEADER, TUNNEL_VERSION_HEADER, build_ws_upgrade_request,
-    read_ws_accept_response, tunnel_over_websocket,
+    TUNNEL_HOSTNAME_HEADER, TUNNEL_NONCE_HEADER, TUNNEL_PID_HEADER, TUNNEL_PROOF_HEADER,
+    TUNNEL_TS_HEADER, TUNNEL_VERSION_HEADER, build_ws_upgrade_request, read_ws_accept_response,
+    tunnel_over_websocket,
 };
 use crate::tunnel::{
     AuthLine, TUNNEL_PROTOCOL_VERSION, TransportKind, TunnelRole, TunnelTransport,
-    decode_auth_reply, encode_auth, protocol_version_mismatch, read_crlf_line, sanitize_hostname,
-    serve_tunnel_stream,
+    decode_auth_reply, encode_auth, proof_for, protocol_version_mismatch, read_crlf_line,
+    sanitize_hostname, serve_tunnel_stream,
 };
 
 /// How long the client waits for the QUIC handshake before it gives up
@@ -196,6 +205,60 @@ fn hostname() -> Option<String> {
     sanitize_hostname(&name.to_string_lossy())
 }
 
+/// One connection attempt's proof of possession.
+///
+/// The triple is drawn once per attempt — a QUIC attempt that falls
+/// back to TCP sends a different one — so two attempts in the same
+/// second still carry different proofs.
+struct AttemptProof {
+    /// The tun's Unix time in seconds, as decimal ASCII.
+    ts: String,
+    /// The nonce: 32 lower-case hex characters.
+    nonce: String,
+    /// `HMAC-SHA256(token, ts || nonce)`, 64 lower-case hex characters.
+    proof: String,
+}
+
+impl AttemptProof {
+    /// A fresh proof for one attempt.
+    ///
+    /// `None` means the clock is before the Unix epoch: a negative
+    /// timestamp would put a sign on the wire.
+    fn fresh(token: &str) -> Option<Self> {
+        let ts = unix_now_secs()?.to_string();
+        let nonce = fresh_nonce();
+        let proof = proof_for(token, &ts, &nonce);
+        Some(Self { ts, nonce, proof })
+    }
+}
+
+/// 16 bytes from the CSPRNG, in lower-case hex.
+fn fresh_nonce() -> String {
+    use rand::Rng;
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill(&mut bytes);
+    let mut nonce = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(nonce, "{byte:02x}");
+    }
+    nonce
+}
+
+/// Whether a tun name can travel on the wire.
+///
+/// The name rides in the `AUTH` line's whitespace-split fields and in
+/// the `/tunnel?name=…` query of the upgrade request, so a control
+/// character, whitespace or one of `&`, `#`, `?`, `%` would break the
+/// line or corrupt the query. Such a name already produces a malformed
+/// handshake; refusing it up front turns a silent failure into an
+/// error the operator can read.
+fn name_is_wire_safe(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '&' | '#' | '?' | '%'))
+}
+
 /// The tunnel client: it dials the gateway, serves the streams the
 /// gateway opens and relays them to their targets.
 pub struct TunnelClient {
@@ -287,6 +350,13 @@ impl TunnelClient {
     /// outcome names the transport that was actually used, so a caller
     /// can tell a QUIC session from a fallback session.
     pub async fn connect_once(&self) -> SessionOutcome {
+        if let Err(error) = self.preflight() {
+            return SessionOutcome::NotConnected {
+                transport: None,
+                error,
+            };
+        }
+
         let (host, port) = match parse_server(&self.settings.server) {
             Ok(server) => server,
             Err(error) => {
@@ -362,25 +432,27 @@ impl TunnelClient {
                         Err(e) => {
                             // The gateway could not be **trusted**,
                             // or it refused the session. Falling
-                            // back here would send the bearer token
-                            // over the unencrypted WebSocket/TCP
-                            // transport — to whoever is presenting
-                            // the wrong certificate, or with no gain
-                            // at all. That is the exact downgrade the
-                            // QUIC transport exists to prevent, so
-                            // refuse and let the operator fix it (or
-                            // choose the fallback transport
-                            // deliberately).
+                            // back here would send the relayed traffic
+                            // and a session credential over the
+                            // unencrypted WebSocket/TCP transport — to
+                            // whoever is presenting the wrong
+                            // certificate, or with no gain at all.
+                            // That is the exact downgrade the QUIC
+                            // transport exists to prevent, so refuse
+                            // and let the operator fix it (or choose
+                            // the fallback transport deliberately).
                             let reason = match &e {
                                 QuicConnectError::Untrusted(_) => format!(
                                     "the gateway's QUIC certificate is not trusted ({e}); refusing \
                                      to fall back to the unencrypted WebSocket/TCP transport — \
-                                     falling back would send the bearer token in cleartext"
+                                     falling back would hand the relayed traffic and a session \
+                                     credential to a peer that is not the pinned gateway"
                                 ),
                                 _ => format!(
                                     "the QUIC session was refused ({e}); not falling back to the \
                                      unencrypted WebSocket/TCP transport — it would carry the \
-                                     bearer token in cleartext for no gain"
+                                     relayed traffic and a session credential in cleartext for \
+                                     no gain"
                                 ),
                             };
                             error!(
@@ -406,6 +478,35 @@ impl TunnelClient {
                 error,
             },
         }
+    }
+
+    /// The refusals that happen before anything is dialled.
+    ///
+    /// No connection is opened for a refusal, so the outcome names no
+    /// transport. `Invalid` is not `Unreachable`, so nothing falls
+    /// back either.
+    fn preflight(&self) -> Result<()> {
+        if self.settings.token.is_empty() {
+            return Err(TunnelError::Invalid(
+                "the tun's token is empty: a proof of possession cannot be computed without it"
+                    .into(),
+            ));
+        }
+        if !name_is_wire_safe(&self.settings.name) {
+            return Err(TunnelError::Invalid(format!(
+                "the tun's name {:?} is not usable on the wire: it must not be empty or carry a \
+                 control character, whitespace or one of & # ? %",
+                self.settings.name
+            )));
+        }
+        if unix_now_secs().is_none() {
+            return Err(TunnelError::Invalid(
+                "the system clock is before the Unix epoch: the handshake's timestamp would \
+                 carry a sign"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Connect over QUIC and authenticate on a control stream.
@@ -446,23 +547,33 @@ impl TunnelClient {
             }
         );
 
-        // QUIC has no upgrade request to carry the token in, so the
+        // QUIC has no upgrade request to carry the proof in, so the
         // client opens a control stream and authenticates there.
         //
         // A failure here is **not** "the gateway is unreachable": the
         // handshake completed, so the gateway was reached. Calling it
         // unreachable would let the client fall back to the
-        // unencrypted transport and hand the bearer token to the very
-        // gateway that just failed the exchange.
+        // unencrypted transport and hand the relayed traffic and a
+        // session credential to the very gateway that just failed the
+        // exchange.
+        let attempt = AttemptProof::fresh(&self.settings.token).ok_or_else(|| {
+            QuicConnectError::Refused(
+                "the system clock is before the Unix epoch: the handshake's timestamp would \
+                 carry a sign"
+                    .into(),
+            )
+        })?;
         let mut control = transport
             .open_stream()
             .await
             .map_err(|e| QuicConnectError::Refused(format!("open the QUIC control stream: {e}")))?;
         control
             .write_all(&encode_auth(&AuthLine {
-                token: self.settings.token.clone(),
+                proof: attempt.proof,
                 name: self.settings.name.clone(),
                 version: TUNNEL_PROTOCOL_VERSION,
+                ts: attempt.ts,
+                nonce: attempt.nonce,
                 pid: Some(metadata.pid),
                 hostname: metadata.hostname.clone(),
             }))
@@ -554,17 +665,24 @@ impl TunnelClient {
         port: u16,
         metadata: &SessionMetadata,
     ) -> Result<Arc<dyn TunnelTransport>> {
+        let attempt = AttemptProof::fresh(&self.settings.token).ok_or_else(|| {
+            TunnelError::Invalid(
+                "the system clock is before the Unix epoch: the handshake's timestamp would \
+                 carry a sign"
+                    .into(),
+            )
+        })?;
         let tcp = TcpStream::connect((host, port)).await.map_err(|e| {
             TunnelError::Unreachable(format!("tcp connect to {}: {e}", self.settings.server))
         })?;
         let (mut tcp_read, mut tcp_write) = tcp.into_split();
         let path = format!("/tunnel?name={}", self.settings.name);
         let host_header = &self.settings.server;
-        // The protocol version and the diagnostics ride in the upgrade
-        // request — it is the only handshake the TCP fallback has.
-        let extra_headers = upgrade_headers(metadata);
-        let (req_bytes, key) =
-            build_ws_upgrade_request(&path, host_header, &self.settings.token, &extra_headers);
+        // The proof, the protocol version and the diagnostics ride in
+        // the upgrade request — it is the only handshake the TCP
+        // fallback has.
+        let extra_headers = upgrade_headers(metadata, &attempt);
+        let (req_bytes, key) = build_ws_upgrade_request(&path, host_header, &extra_headers);
         tcp_write
             .write_all(&req_bytes)
             .await
@@ -580,7 +698,16 @@ impl TunnelClient {
                 "the gateway did not answer the upgrade within {UPGRADE_REPLY_TIMEOUT_SECS}s"
             ))
         })?
-        .map_err(|e| TunnelError::Refused(format!("the gateway refused the upgrade: {e}")))?;
+        // A wrong clock is the likeliest reason for a refusal the tun
+        // cannot see into, so the message carries the status line the
+        // gateway answered and the tun's own `ts` — never the proof or
+        // the nonce.
+        .map_err(|e| {
+            TunnelError::Refused(format!(
+                "the gateway refused the upgrade (tun ts={}): {e}",
+                attempt.ts
+            ))
+        })?;
         let transport = OwnedTcpHalf {
             reader: tcp_read,
             writer: tcp_write,
@@ -632,16 +759,20 @@ impl TunnelClient {
 }
 
 /// The headers the tun's upgrade request carries besides the built-in
-/// ones: the protocol version and the session's diagnostics.
+/// ones: the proof of possession, the protocol version and the
+/// session's diagnostics.
 ///
 /// The hostname header is left out when the host could not be named —
 /// the handshake does not depend on it.
-fn upgrade_headers(metadata: &SessionMetadata) -> Vec<(String, String)> {
+fn upgrade_headers(metadata: &SessionMetadata, attempt: &AttemptProof) -> Vec<(String, String)> {
     let mut headers = vec![
         (
             TUNNEL_VERSION_HEADER.to_string(),
             TUNNEL_PROTOCOL_VERSION.to_string(),
         ),
+        (TUNNEL_PROOF_HEADER.to_string(), attempt.proof.clone()),
+        (TUNNEL_TS_HEADER.to_string(), attempt.ts.clone()),
+        (TUNNEL_NONCE_HEADER.to_string(), attempt.nonce.clone()),
         (TUNNEL_PID_HEADER.to_string(), metadata.pid.to_string()),
     ];
     if let Some(hostname) = &metadata.hostname {
@@ -656,6 +787,15 @@ fn unix_now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// The current time as a Unix timestamp in seconds, refused before
+/// the epoch.
+fn unix_now_secs() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
 }
 
 /// Split `host:port` into the host and the port.
@@ -1015,11 +1155,11 @@ async fn connect_backend(addrs: &[IpAddr], port: u16) -> std::io::Result<TcpStre
 /// A gateway that cannot be **reached** may: the network most likely
 /// blocks UDP, and the fallback is the only way through. A gateway
 /// that cannot be **trusted** may not — the fallback is unencrypted,
-/// so falling back would hand the bearer token to whoever is
-/// presenting the wrong certificate. That is the exact downgrade the
-/// QUIC transport exists to prevent, so the client refuses and the
-/// operator has to fix the pin (or choose the fallback transport
-/// deliberately).
+/// so falling back would hand the relayed traffic and a session
+/// credential to whoever is presenting the wrong certificate. That is
+/// the exact downgrade the QUIC transport exists to prevent, so the
+/// client refuses and the operator has to fix the pin (or choose the
+/// fallback transport deliberately).
 fn quic_failure_falls_back(error: &QuicConnectError) -> bool {
     matches!(error, QuicConnectError::Unreachable(_))
 }
@@ -1042,9 +1182,10 @@ mod tests {
     }
 
     /// A gateway that cannot be **trusted** may not: falling back
-    /// would send the bearer token in cleartext to whoever is
-    /// presenting the wrong certificate. Neither may a refused
-    /// session or a pin store that cannot be written.
+    /// would send the relayed traffic and a session credential in
+    /// cleartext to whoever is presenting the wrong certificate.
+    /// Neither may a refused session or a pin store that cannot be
+    /// written.
     #[test]
     fn an_untrusted_gateway_may_not_fall_back() {
         assert!(!quic_failure_falls_back(&QuicConnectError::Untrusted(
@@ -1431,7 +1572,8 @@ mod tests {
             pid: 4242,
             hostname: None,
         };
-        let headers = upgrade_headers(&metadata);
+        let attempt = AttemptProof::fresh("secret-token").unwrap();
+        let headers = upgrade_headers(&metadata, &attempt);
         assert!(
             headers
                 .iter()
@@ -1444,8 +1586,7 @@ mod tests {
                 .any(|(name, _)| name == TUNNEL_HOSTNAME_HEADER),
             "a host without a name must not report one: {headers:?}"
         );
-        let (bytes, _) =
-            build_ws_upgrade_request("/tunnel?name=office", "gw:8080", "tok", &headers);
+        let (bytes, _) = build_ws_upgrade_request("/tunnel?name=office", "gw:8080", &headers);
         let text = String::from_utf8(bytes).unwrap();
         assert!(
             text.contains(&format!("{TUNNEL_PID_HEADER}: 4242\r\n")),
@@ -1462,13 +1603,152 @@ mod tests {
             pid: 4242,
             hostname: Some("office.example.com".to_string()),
         };
-        let headers = upgrade_headers(&metadata);
-        let (bytes, _) =
-            build_ws_upgrade_request("/tunnel?name=office", "gw:8080", "tok", &headers);
+        let attempt = AttemptProof::fresh("secret-token").unwrap();
+        let headers = upgrade_headers(&metadata, &attempt);
+        let (bytes, _) = build_ws_upgrade_request("/tunnel?name=office", "gw:8080", &headers);
         let text = String::from_utf8(bytes).unwrap();
         assert!(
             text.contains(&format!("{TUNNEL_HOSTNAME_HEADER}: office.example.com\r\n")),
             "{text}"
         );
+    }
+
+    /// The upgrade request carries the proof, the timestamp and the
+    /// nonce — and no bearer token.
+    #[test]
+    fn the_upgrade_request_carries_the_proof_and_no_token() {
+        let metadata = SessionMetadata {
+            pid: 4242,
+            hostname: None,
+        };
+        let attempt = AttemptProof::fresh("secret-token").unwrap();
+        let headers = upgrade_headers(&metadata, &attempt);
+        let (bytes, _) = build_ws_upgrade_request("/tunnel?name=office", "gw:8080", &headers);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            text.contains(&format!("{TUNNEL_PROOF_HEADER}: {}\r\n", attempt.proof)),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("{TUNNEL_TS_HEADER}: {}\r\n", attempt.ts)),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("{TUNNEL_NONCE_HEADER}: {}\r\n", attempt.nonce)),
+            "{text}"
+        );
+        assert!(!text.contains("secret-token"), "{text}");
+        assert!(!text.contains("Authorization"), "{text}");
+    }
+
+    /// The timestamp is the tun's Unix time in seconds, as decimal
+    /// ASCII: parsing it and rendering it again gives the string
+    /// itself, so the bytes the MAC covers are canonical.
+    #[test]
+    fn the_timestamp_is_canonical_decimal_ascii() {
+        let attempt = AttemptProof::fresh("secret-token").unwrap();
+        let parsed: u64 = attempt.ts.parse().expect("the timestamp must be a number");
+        assert_eq!(parsed.to_string(), attempt.ts);
+        assert!(
+            attempt.ts.bytes().all(|byte| byte.is_ascii_digit()),
+            "the timestamp must carry digits only: {}",
+            attempt.ts
+        );
+    }
+
+    /// The nonce is exactly 32 lower-case hex characters, and two
+    /// attempts never carry the same one — so two attempts in the same
+    /// second still carry different proofs.
+    #[test]
+    fn the_nonce_is_fresh_and_well_formed() {
+        let first = AttemptProof::fresh("secret-token").unwrap();
+        let second = AttemptProof::fresh("secret-token").unwrap();
+        for attempt in [&first, &second] {
+            assert_eq!(attempt.nonce.len(), 32, "{}", attempt.nonce);
+            assert!(
+                attempt
+                    .nonce
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+                "the nonce must be lower-case hex: {}",
+                attempt.nonce
+            );
+            assert_eq!(attempt.proof.len(), 64, "{}", attempt.proof);
+        }
+        assert_ne!(first.nonce, second.nonce);
+        assert_ne!(first.proof, second.proof);
+        assert!(crate::tunnel::verify_proof(
+            "secret-token",
+            &first.ts,
+            &first.nonce,
+            &first.proof
+        ));
+    }
+
+    /// A name that travels on the wire is not empty and carries none of
+    /// the characters that would break the `AUTH` line's whitespace
+    /// split or the `/tunnel?name=…` query.
+    #[test]
+    fn a_wire_safe_name_is_accepted_and_anything_else_is_refused() {
+        for name in ["office", "office.example.com", "home-nas_1"] {
+            assert!(name_is_wire_safe(name), "{name:?} must be accepted");
+        }
+        for name in [
+            "",
+            "two words",
+            "tab\tname",
+            "line\r\nbreak",
+            "nul\0name",
+            "a&b",
+            "a#b",
+            "a?b",
+            "a%b",
+        ] {
+            assert!(!name_is_wire_safe(name), "{name:?} must be refused");
+        }
+    }
+
+    /// A name that is not wire-safe is refused before anything is
+    /// dialled: the outcome names no transport.
+    #[tokio::test]
+    async fn an_unusable_name_opens_no_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = TunnelClient::new(TunSettings {
+            server: "127.0.0.1:9001".into(),
+            token: "secret-token".into(),
+            name: "not a name".into(),
+            transport: TransportSelector::Auto,
+            pin_path: dir.path().join("tun.pins"),
+            quic_failure_path: dir.path().join("tun.quic-fail"),
+        });
+        match client.connect_once().await {
+            SessionOutcome::NotConnected { transport, error } => {
+                assert_eq!(transport, None, "no transport may be attempted");
+                assert!(matches!(error, TunnelError::Invalid(_)), "{error}");
+            }
+            other => panic!("the session must not have been established: {other:?}"),
+        }
+    }
+
+    /// An empty token is refused before anything is dialled: a proof of
+    /// possession cannot be computed without a key.
+    #[tokio::test]
+    async fn an_empty_token_opens_no_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = TunnelClient::new(TunSettings {
+            server: "127.0.0.1:9001".into(),
+            token: String::new(),
+            name: "office".into(),
+            transport: TransportSelector::Auto,
+            pin_path: dir.path().join("tun.pins"),
+            quic_failure_path: dir.path().join("tun.quic-fail"),
+        });
+        match client.connect_once().await {
+            SessionOutcome::NotConnected { transport, error } => {
+                assert_eq!(transport, None, "no transport may be attempted");
+                assert!(matches!(error, TunnelError::Invalid(_)), "{error}");
+            }
+            other => panic!("the session must not have been established: {other:?}"),
+        }
     }
 }

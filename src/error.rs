@@ -26,15 +26,15 @@ pub enum Error {
     Unreachable(String),
     /// The gateway's certificate is not the one this tun pinned.
     /// Falling back is not allowed: the fallback is unencrypted, so it
-    /// would hand the bearer token to whoever is presenting the wrong
-    /// certificate.
+    /// would hand the relayed traffic and a session credential to
+    /// whoever is presenting the wrong certificate.
     #[error("untrusted: {0}")]
     Untrusted(String),
-    /// The gateway refused the session — a bad token, a protocol
-    /// version mismatch, a peer that answered QUIC but refused our
-    /// protocol — or the session did not come up after the handshake.
-    /// The gateway was reached, so a fallback to the unencrypted
-    /// transport is not allowed.
+    /// The gateway refused the session — a proof that did not verify,
+    /// a protocol version mismatch, a peer that answered QUIC but
+    /// refused our protocol — or the session did not come up after the
+    /// handshake. The gateway was reached, so a fallback to the
+    /// unencrypted transport is not allowed.
     #[error("refused: {0}")]
     Refused(String),
 }

@@ -30,8 +30,11 @@ use pangolin_tun::{
     SessionOutcome,
     TUNNEL_ALPN,
     TUNNEL_HOSTNAME_HEADER,
+    TUNNEL_NONCE_HEADER,
     TUNNEL_PID_HEADER,
+    TUNNEL_PROOF_HEADER,
     TUNNEL_PROTOCOL_VERSION,
+    TUNNEL_TS_HEADER,
     TUNNEL_VERSION_HEADER,
     // The transport abstraction.
     TransportKind,
@@ -49,7 +52,6 @@ use pangolin_tun::{
     YamuxTunnel,
 
     // The WebSocket/TCP transport.
-    bearer_token,
     // The QUIC transports.
     bind_endpoint,
     bind_endpoint_with_socket,
@@ -73,6 +75,8 @@ use pangolin_tun::{
     fingerprint,
     generate_ws_key,
     install_crypto_provider,
+    // The proof of possession.
+    proof_for,
     // The protocol-version handshake.
     protocol_version_mismatch,
     read_crlf_line,
@@ -85,6 +89,7 @@ use pangolin_tun::{
     serve_tunnel_stream,
     transport_config,
     tunnel_over_websocket,
+    verify_proof,
     write_http_error,
     write_ws_accept_response,
 };

@@ -84,15 +84,59 @@ request stream on it. Over QUIC it writes the line on a **control stream** —
 a stream it opens itself, immediately after the handshake:
 
 ```text
-AUTH <token> <name> <protocol-version>[ pid=<pid>][ hostname=<hostname>]\r\n
+AUTH <proof> <name> <protocol-version> ts=<ts> nonce=<nonce>[ pid=<pid>][ hostname=<hostname>]\r\n
 ```
 
-- `<token>` is the bearer token the gateway validates against its `tun`
-  table.
+- `<proof>` is the proof of possession — see below. The token itself never
+  crosses the wire.
 - `<name>` is the client's registered name.
-- `<protocol-version>` is a decimal number, currently `3`.
+- `<protocol-version>` is a decimal number, currently `4`.
+- `ts=<ts>` is the client's Unix time in seconds, as decimal ASCII, at the
+  moment the attempt was made.
+- `nonce=<nonce>` is 32 lower-case hexadecimal characters — 16 bytes from a
+  CSPRNG — fresh for every connection attempt.
 - `pid=<pid>` is the client's process id.
 - `hostname=<hostname>` is the host the client runs on.
+
+`ts` and `nonce` are **required**, and the reader validates the shape of the
+three credential fields: the proof is 64 lower-case hex characters, the nonce
+is 32 lower-case hex characters, and `ts` is non-empty ASCII digits. A line
+that carries anything else is refused. The fields are kept as the raw
+transmitted bytes, so a verifier never re-serialises them.
+
+### The proof of possession
+
+```text
+proof = hex_lower( HMAC-SHA256( key = token_bytes, msg = ts_bytes || nonce_bytes ) )
+```
+
+- The **key** is the configured token's UTF-8 bytes.
+- The **message** is the ASCII of `ts` immediately followed by the ASCII of
+  `nonce` — no separator, no trimming and no re-serialisation of either field.
+- The tag is rendered as 64 lower-case hexadecimal characters.
+
+Both fields are canonical — `ts` is ASCII digits and `nonce` is exactly 32
+lower-case hex characters at the end — so the concatenation parses back
+unambiguously without a delimiter, and the two ends cannot disagree about the
+layout.
+
+The verifier recomputes the MAC over the bytes it **received** and only
+*parses* `ts` afterwards, for its freshness window; it never re-serialises a
+parsed value into the MAC. An empty token is never a key: a verifier refuses
+it, and a client refuses to connect without one.
+
+Worked vector:
+
+```text
+token = "secret-token"
+ts    = "1700000000"
+nonce = "0123456789abcdef0123456789abcdef"
+proof = d35ca1ce1c8745944204542917e19c4ee63b8435c3027ce6debfb27641197eb7
+```
+
+The proof convinces the gateway that the peer holds the token. It does not
+protect the session: on an unencrypted leg a captured `(proof, ts, nonce)` is
+replayable inside the gateway's freshness window.
 
 The two diagnostics are **optional** and their order does not matter. A key
 the reader does not know is ignored, and a key that appears twice keeps its
@@ -119,23 +163,27 @@ The gateway's answer carries **its** protocol version, so the client can
 refuse a gateway that speaks a different one even when the client's own line
 was accepted.
 
-Over the WebSocket/TCP transport there is no control stream: the token, the
-protocol version and the diagnostics ride in the upgrade request. See
+Over the WebSocket/TCP transport there is no control stream: the proof, the
+`ts`, the `nonce`, the protocol version and the diagnostics ride in the
+upgrade request. See
 [transports.md](transports.md).
 
 ## The protocol version
 
-`TUNNEL_PROTOCOL_VERSION` is `3`. It travels in its own handshake on each
+`TUNNEL_PROTOCOL_VERSION` is `4`. It travels in its own handshake on each
 transport:
 
 - as the `X-Pangolin-Tunnel-Version` header of the WebSocket upgrade request,
 - in the `AUTH` control line over QUIC.
 
+Version 4 is the proof of possession. There is no version-3 path: the bearer
+token is gone, and the two ends are upgraded together.
+
 An end that sees a different number refuses the connection with a message
 naming **both** versions, so the operator can tell which side is behind:
 
 ```text
-tunnel protocol version mismatch: this side speaks v3, the peer speaks v1 - upgrade the tun and the gateway together
+tunnel protocol version mismatch: this side speaks v4, the peer speaks v1 - upgrade the tun and the gateway together
 ```
 
 ## Bounds
