@@ -62,6 +62,11 @@ pub struct TunSettings {
     /// transports.
     pub token: String,
     /// This tun's name, as registered on the gateway.
+    ///
+    /// The name travels in the `AUTH` line and in the
+    /// `/tunnel?name=…` query of the upgrade request: one that is
+    /// empty, or that carries a control character, whitespace or one
+    /// of `&`, `#`, `?`, `%`, is refused before the client dials.
     pub name: String,
     /// Which transport to use: `auto` prefers QUIC and falls back.
     pub transport: TransportSelector,

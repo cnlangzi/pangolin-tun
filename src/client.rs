@@ -232,6 +232,14 @@ impl AttemptProof {
     }
 }
 
+/// Why a clock before the Unix epoch refuses the attempt.
+///
+/// A negative timestamp would put a sign on the wire. The pre-flight
+/// check refuses it before anything is dialled; the per-attempt draws
+/// repeat it for a clock that crosses the epoch in between.
+const CLOCK_BEFORE_EPOCH: &str =
+    "the system clock is before the Unix epoch: the handshake's timestamp would carry a sign";
+
 /// 16 bytes from the CSPRNG, in lower-case hex.
 fn fresh_nonce() -> String {
     use rand::Rng;
@@ -247,11 +255,11 @@ fn fresh_nonce() -> String {
 /// Whether a tun name can travel on the wire.
 ///
 /// The name rides in the `AUTH` line's whitespace-split fields and in
-/// the `/tunnel?name=…` query of the upgrade request, so a control
-/// character, whitespace or one of `&`, `#`, `?`, `%` would break the
-/// line or corrupt the query. Such a name already produces a malformed
-/// handshake; refusing it up front turns a silent failure into an
-/// error the operator can read.
+/// the `/tunnel?name=…` query of the upgrade request. A control
+/// character or whitespace splits the line, and `&`, `#`, `?` and `%`
+/// end or escape the query value — a name carrying one of them
+/// produces a malformed handshake, so it is refused up front and the
+/// operator gets an error instead of a silent failure.
 fn name_is_wire_safe(name: &str) -> bool {
     !name.is_empty()
         && !name
@@ -500,11 +508,7 @@ impl TunnelClient {
             )));
         }
         if unix_now_secs().is_none() {
-            return Err(TunnelError::Invalid(
-                "the system clock is before the Unix epoch: the handshake's timestamp would \
-                 carry a sign"
-                    .into(),
-            ));
+            return Err(TunnelError::Invalid(CLOCK_BEFORE_EPOCH.into()));
         }
         Ok(())
     }
@@ -556,12 +560,19 @@ impl TunnelClient {
         // unencrypted transport and hand the relayed traffic and a
         // session credential to the very gateway that just failed the
         // exchange.
+        //
+        // The proof is drawn here, once the connection is up: a `ts`
+        // taken before the dial could be minutes old by the time the
+        // gateway reads it, and the gateway's freshness window would
+        // refuse it.
         let attempt = AttemptProof::fresh(&self.settings.token).ok_or_else(|| {
-            QuicConnectError::Refused(
-                "the system clock is before the Unix epoch: the handshake's timestamp would \
-                 carry a sign"
-                    .into(),
-            )
+            // The pre-flight check refuses a clock before the epoch
+            // before anything is dialled; this is the same condition
+            // for a clock that crossed the epoch in between. Every
+            // variant of the QUIC error is about the gateway, so a
+            // local state is reported as the refusal it must not fall
+            // back from, with a message that names the clock.
+            QuicConnectError::Refused(CLOCK_BEFORE_EPOCH.into())
         })?;
         let mut control = transport
             .open_stream()
@@ -665,19 +676,18 @@ impl TunnelClient {
         port: u16,
         metadata: &SessionMetadata,
     ) -> Result<Arc<dyn TunnelTransport>> {
-        let attempt = AttemptProof::fresh(&self.settings.token).ok_or_else(|| {
-            TunnelError::Invalid(
-                "the system clock is before the Unix epoch: the handshake's timestamp would \
-                 carry a sign"
-                    .into(),
-            )
-        })?;
         let tcp = TcpStream::connect((host, port)).await.map_err(|e| {
             TunnelError::Unreachable(format!("tcp connect to {}: {e}", self.settings.server))
         })?;
         let (mut tcp_read, mut tcp_write) = tcp.into_split();
         let path = format!("/tunnel?name={}", self.settings.name);
         let host_header = &self.settings.server;
+        // The proof is drawn once the connection is up: the dial has
+        // no timeout of its own, so a `ts` taken before it could be
+        // minutes old by the time the gateway reads it, and the
+        // gateway's freshness window would refuse it.
+        let attempt = AttemptProof::fresh(&self.settings.token)
+            .ok_or_else(|| TunnelError::Invalid(CLOCK_BEFORE_EPOCH.into()))?;
         // The proof, the protocol version and the diagnostics ride in
         // the upgrade request — it is the only handshake the TCP
         // fallback has.
