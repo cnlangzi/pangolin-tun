@@ -10,7 +10,7 @@ mod common;
 use common::{
     backend_at, connect_to, each_transport, echo_backend, open_raw_stream, open_stream, round_trip,
 };
-use pangolin_tun::{TunnelStream, encode_connect, read_crlf_line};
+use kyno_tun::{TunnelStream, encode_connect, read_crlf_line};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 

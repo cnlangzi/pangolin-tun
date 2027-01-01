@@ -3,7 +3,7 @@
 //! These tests use nothing but the exported items — they are what an
 //! implementer in another language builds against.
 
-use pangolin_tun::{
+use kyno_tun::{
     AuthLine, TUNNEL_PROTOCOL_VERSION, decode_auth, decode_auth_reply, decode_connect,
     decode_connect_reply, encode_auth, encode_auth_reply, encode_connect, encode_connect_reply,
     proof_for, protocol_version_mismatch, sanitize_hostname, verify_proof,

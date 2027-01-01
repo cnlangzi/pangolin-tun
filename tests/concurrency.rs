@@ -5,9 +5,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{AuthReply, DEADLINE, Gateway, QuicMode, UpgradeReply, client, echo_backend};
-use pangolin_tun::{
-    SessionOutcome, TransportKind, TransportSelector, encode_connect, read_crlf_line,
-};
+use kyno_tun::{SessionOutcome, TransportKind, TransportSelector, encode_connect, read_crlf_line};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The tunnel carries far more than a hundred concurrent streams.

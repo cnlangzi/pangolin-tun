@@ -1,10 +1,10 @@
-# pangolin-tun
+# kyno-tun
 
-[![crates.io](https://img.shields.io/crates/v/pangolin-tun.svg)](https://crates.io/crates/pangolin-tun)
-[![docs.rs](https://img.shields.io/docsrs/pangolin-tun.svg)](https://docs.rs/pangolin-tun)
+[![crates.io](https://img.shields.io/crates/v/kyno-tun.svg)](https://crates.io/crates/kyno-tun)
+[![docs.rs](https://img.shields.io/docsrs/kyno-tun.svg)](https://docs.rs/kyno-tun)
 
-`pangolin-tun` is a Rust library that carries the Pangolin tunnel's wire
-protocol **and** the tunnel client. Its users are the two ends of a Pangolin
+`kyno-tun` is a Rust library that carries the Kyno tunnel's wire
+protocol **and** the tunnel client. Its users are the two ends of a Kyno
 tunnel: the gateway, which accepts inbound traffic and splices it into a
 tunnel, and the client, which runs in the operator's own network and relays
 those bytes to a backend the gateway cannot reach.
@@ -18,7 +18,7 @@ The crate is deliberately small in scope. It holds:
   QUIC-to-TCP fallback.
 
 It holds no configuration format and no binary. The `tun.yml` schema and the
-`pangolin-tun` binary stay in the gateway's repository, next to each other; a
+`kyno-tun` binary stay in the gateway's repository, next to each other; a
 caller injects plain settings instead.
 
 ## The tunnel is a splice
@@ -146,15 +146,15 @@ and consults no environment variable.
 
 ```rust
 use std::path::PathBuf;
-use pangolin_tun::{TunnelClient, TransportSelector, TunSettings};
+use kyno_tun::{TunnelClient, TransportSelector, TunSettings};
 
 let client = TunnelClient::new(TunSettings {
     server: "gateway.example.com:8443".into(),
     token: "the tun's secret".into(),
     name: "office".into(),
     transport: TransportSelector::Auto,
-    pin_path: PathBuf::from("/var/lib/pangolin/tun.pins"),
-    quic_failure_path: PathBuf::from("/var/lib/pangolin/tun.quic-fail"),
+    pin_path: PathBuf::from("/var/lib/kyno/tun.pins"),
+    quic_failure_path: PathBuf::from("/var/lib/kyno/tun.quic-fail"),
 });
 
 // `run` never returns: cancel the future to stop the client.
@@ -192,7 +192,7 @@ without the operator copying certificates between nodes. A changed gateway
 certificate is repaired through the pin store:
 
 ```rust
-let pins = PinStore::open("/var/lib/pangolin/tun.pins")?;
+let pins = PinStore::open("/var/lib/kyno/tun.pins")?;
 pins.remove("the stale fingerprint")?;   // persist the change
 pins.clear()?;                          // or trust whatever comes next
 ```

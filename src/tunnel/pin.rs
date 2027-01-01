@@ -159,7 +159,7 @@ impl PinStore {
     fn persist(&self) -> Result<()> {
         let pins = self.pins.lock();
         let mut body = String::from(
-            "# Pangolin tunnel — trusted gateway certificate fingerprints.\n\
+            "# Kyno tunnel — trusted gateway certificate fingerprints.\n\
              # One SHA-256 fingerprint (lower-case hex) per line.\n\
              # Delete a line to stop trusting that gateway; add a line to trust another one.\n",
         );

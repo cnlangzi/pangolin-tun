@@ -7,7 +7,7 @@ use common::{
     AuthReply, DEADLINE, Gateway, QuicMode, TRANSFER_DEADLINE, UpgradeReply, client, client_at,
     connect_to, echo_backend, full_duplex_echo_backend, full_duplex_transfer, round_trip,
 };
-use pangolin_tun::{
+use kyno_tun::{
     Error, SessionOutcome, TransportKind, TransportSelector, encode_connect, read_crlf_line,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

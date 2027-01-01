@@ -121,8 +121,8 @@ mod tests {
             token: "secret-token".into(),
             name: "office".into(),
             transport: TransportSelector::Auto,
-            pin_path: PathBuf::from("/var/lib/pangolin/tun.pins"),
-            quic_failure_path: PathBuf::from("/var/lib/pangolin/tun.quic-fail"),
+            pin_path: PathBuf::from("/var/lib/kyno/tun.pins"),
+            quic_failure_path: PathBuf::from("/var/lib/kyno/tun.quic-fail"),
         };
         let dumped = format!("{settings:?}");
         assert!(!dumped.contains("secret-token"), "{dumped}");

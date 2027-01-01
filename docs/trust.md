@@ -33,7 +33,7 @@ The client trusts the gateway **on first use**. The pin file holds the
 fingerprints it trusts, one per line:
 
 ```text
-# Pangolin tunnel — trusted gateway certificate fingerprints.
+# Kyno tunnel — trusted gateway certificate fingerprints.
 # One SHA-256 fingerprint (lower-case hex) per line.
 # Delete a line to stop trusting that gateway; add a line to trust another one.
 3f9a…c1
@@ -71,7 +71,7 @@ says how to re-pin:
 ```text
 the gateway's QUIC certificate is not trusted: it presented the fingerprint bb…,
 but this tun only trusts the fingerprint aa…. To trust the new certificate,
-remove the stale fingerprint(s) from /var/lib/pangolin/tun.pins and reconnect
+remove the stale fingerprint(s) from /var/lib/kyno/tun.pins and reconnect
 — the tun then pins the new one.
 ```
 
@@ -81,7 +81,7 @@ A gateway whose certificate changed is repaired through the pin store — no
 hand-editing of the file required:
 
 ```rust
-let pins = PinStore::open("/var/lib/pangolin/tun.pins")?;
+let pins = PinStore::open("/var/lib/kyno/tun.pins")?;
 
 // Remove one stale fingerprint and persist the change. Returns
 // whether the fingerprint was in the list.

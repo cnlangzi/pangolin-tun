@@ -37,14 +37,14 @@ release:
 	@if git rev-parse -q --verify "refs/tags/v$(VERSION)" >/dev/null; then echo "the tag v$(VERSION) already exists locally; finish the release with: gh release create v$(VERSION)" >&2; exit 1; fi
 	@remote_tags=$$(git ls-remote --tags origin "v$(VERSION)") || { echo "cannot reach origin to look for the tag v$(VERSION)" >&2; exit 1; }; \
 		test -z "$$remote_tags" || { echo "the tag v$(VERSION) already exists on origin" >&2; exit 1; }
-	@status=$$(curl -s -o /dev/null -w '%{http_code}' -H 'User-Agent: pangolin-tun-release' "https://crates.io/api/v1/crates/pangolin-tun/$(VERSION)" || true); \
+	@status=$$(curl -s -o /dev/null -w '%{http_code}' -H 'User-Agent: kyno-tun-release' "https://crates.io/api/v1/crates/kyno-tun/$(VERSION)" || true); \
 		case "$$status" in \
 			404) ;; \
-			200) echo "crates.io already carries pangolin-tun $(VERSION)" >&2; exit 1 ;; \
-			*) echo "cannot tell whether crates.io carries pangolin-tun $(VERSION) (HTTP $$status)" >&2; exit 1 ;; \
+			200) echo "crates.io already carries kyno-tun $(VERSION)" >&2; exit 1 ;; \
+			*) echo "cannot tell whether crates.io carries kyno-tun $(VERSION) (HTTP $$status)" >&2; exit 1 ;; \
 		esac
 	@$(MAKE) fmt-check lint test doc
 	@git commit --allow-empty -m "chore(release): $(VERSION)"
-	@git tag -a "v$(VERSION)" -m "pangolin-tun $(VERSION)"
+	@git tag -a "v$(VERSION)" -m "kyno-tun $(VERSION)"
 	@git push --atomic origin HEAD:main "v$(VERSION)"
 	@gh release create "v$(VERSION)" --generate-notes --verify-tag $(PRERELEASE_FLAG)

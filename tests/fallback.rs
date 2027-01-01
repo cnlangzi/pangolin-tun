@@ -12,8 +12,8 @@ use common::{
     AuthReply, DEADLINE, Gateway, LONG_DEADLINE, QuicMode, TOKEN, UpgradeReply, client, client_at,
     connect_to, echo_backend, round_trip, unix_now,
 };
-use pangolin_tun::client::QUIC_PROBE_SKIP_SECS;
-use pangolin_tun::{
+use kyno_tun::client::QUIC_PROBE_SKIP_SECS;
+use kyno_tun::{
     Error, SessionOutcome, TransportKind, TransportSelector, TunSettings, verify_proof,
 };
 
@@ -394,7 +394,7 @@ async fn an_unreadable_pin_file_stops_the_quic_attempt() {
     let gateway = Gateway::bind(QuicMode::Blackhole, AuthReply::Accept, UpgradeReply::Accept).await;
     let dir = tempfile::tempdir().unwrap();
     // The pin file's path points at a directory: it cannot be read.
-    let client = pangolin_tun::TunnelClient::new(TunSettings {
+    let client = kyno_tun::TunnelClient::new(TunSettings {
         server: gateway.addr.clone(),
         token: TOKEN.to_string(),
         name: common::NAME.to_string(),

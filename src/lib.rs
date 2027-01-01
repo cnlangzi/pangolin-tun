@@ -1,8 +1,8 @@
-//! # pangolin-tun
+//! # kyno-tun
 //!
-//! The Pangolin tunnel's wire protocol and its client, as one library.
+//! The Kyno tunnel's wire protocol and its client, as one library.
 //!
-//! A **tunnel** is the connection between a Pangolin gateway and a
+//! A **tunnel** is the connection between a Kyno gateway and a
 //! client that runs in the operator's own network — a home NAS, an
 //! office server, a laptop. The gateway opens a byte stream per
 //! request and the client relays those bytes to a backend it can
@@ -61,15 +61,15 @@
 //!
 //! ```no_run
 //! # use std::path::PathBuf;
-//! # use pangolin_tun::{TunnelClient, TransportSelector, TunSettings};
+//! # use kyno_tun::{TunnelClient, TransportSelector, TunSettings};
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let client = TunnelClient::new(TunSettings {
 //!     server: "gateway.example.com:8443".into(),
 //!     token: "the tun's secret".into(),
 //!     name: "office".into(),
 //!     transport: TransportSelector::Auto,
-//!     pin_path: PathBuf::from("/var/lib/pangolin/tun.pins"),
-//!     quic_failure_path: PathBuf::from("/var/lib/pangolin/tun.quic-fail"),
+//!     pin_path: PathBuf::from("/var/lib/kyno/tun.pins"),
+//!     quic_failure_path: PathBuf::from("/var/lib/kyno/tun.quic-fail"),
 //! });
 //!
 //! let (_shutdown, mut stopped) = tokio::sync::watch::channel(false);

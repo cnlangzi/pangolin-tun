@@ -50,12 +50,12 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          status=$(curl -s -o /dev/null -w '%{http_code}' -H 'User-Agent: pangolin-tun-release' "https://crates.io/api/v1/crates/pangolin-tun/$VERSION" || true)
+          status=$(curl -s -o /dev/null -w '%{http_code}' -H 'User-Agent: kyno-tun-release' "https://crates.io/api/v1/crates/kyno-tun/$VERSION" || true)
           case "$status" in
             404) echo "published=false" >> "$GITHUB_OUTPUT" ;;
             200) echo "published=true" >> "$GITHUB_OUTPUT" ;;
             *)
-              echo "::error::cannot tell whether crates.io carries pangolin-tun $VERSION (HTTP $status)"
+              echo "::error::cannot tell whether crates.io carries kyno-tun $VERSION (HTTP $status)"
               exit 1
               ;;
           esac
@@ -64,7 +64,7 @@ jobs:
         if: steps.registry.outputs.published == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: echo "pangolin-tun $VERSION is already published on crates.io, skipping the upload"
+        run: echo "kyno-tun $VERSION is already published on crates.io, skipping the upload"
 
       - name: Publish to crates.io
         if: steps.registry.outputs.published == 'false'
