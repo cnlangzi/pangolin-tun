@@ -30,11 +30,25 @@
 //! * **QUIC** — the primary transport. One connection per client, one
 //!   bidirectional stream per request, encrypted by default. The
 //!   client authenticates on a control stream right after the
-//!   handshake: `AUTH <token> <name> <protocol-version>`, followed by
-//!   the optional `pid=` and `hostname=` diagnostics.
+//!   handshake: `AUTH <proof> <name> <protocol-version> ts=<ts>
+//!   nonce=<nonce>`, followed by the optional `pid=` and `hostname=`
+//!   diagnostics.
 //! * **WebSocket over TCP** — the fallback for networks where UDP is
-//!   blocked. The token, the protocol version and the diagnostics ride
+//!   blocked. The proof, the protocol version and the diagnostics ride
 //!   in the WebSocket upgrade request.
+//!
+//! ## Authentication
+//!
+//! The tun never puts its token on the wire. It sends a **proof of
+//! possession** — `HMAC-SHA256(key = token, msg = ts || nonce)`, in
+//! lower-case hex — over a fresh `(ts, nonce)` pair, and the gateway
+//! recomputes it with [`proof_for`] / [`verify_proof`]. The token is
+//! the long-lived secret; the proof is a credential for the gateway's
+//! freshness window only.
+//!
+//! On the WebSocket/TCP fallback the leg is unencrypted, so the proof
+//! is replayable inside that window and the relayed traffic stays
+//! readable: the change protects the token, not the session.
 //!
 //! See `docs/protocol.md`, `docs/transports.md` and `docs/trust.md`
 //! for the details an implementer in another language needs.
@@ -51,7 +65,7 @@
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let client = TunnelClient::new(TunSettings {
 //!     server: "gateway.example.com:8443".into(),
-//!     token: "the tun's bearer token".into(),
+//!     token: "the tun's secret".into(),
 //!     name: "office".into(),
 //!     transport: TransportSelector::Auto,
 //!     pin_path: PathBuf::from("/var/lib/pangolin/tun.pins"),
@@ -100,17 +114,18 @@ pub use tunnel::quic::{
     certificate_dir, fingerprint, transport_config,
 };
 pub use tunnel::ws::{
-    TUNNEL_HOSTNAME_HEADER, TUNNEL_PID_HEADER, TUNNEL_VERSION_HEADER, WsUpgradeRequest,
-    YAMUX_MAX_STREAM_WINDOW_SIZE, YamuxStream, YamuxTunnel, bearer_token, build_ws_upgrade_request,
-    compute_ws_accept, generate_ws_key, read_ws_accept_response, read_ws_upgrade_request,
-    tunnel_over_websocket, write_http_error, write_ws_accept_response,
+    TUNNEL_HOSTNAME_HEADER, TUNNEL_NONCE_HEADER, TUNNEL_PID_HEADER, TUNNEL_PROOF_HEADER,
+    TUNNEL_TS_HEADER, TUNNEL_VERSION_HEADER, WsUpgradeRequest, YAMUX_MAX_STREAM_WINDOW_SIZE,
+    YamuxStream, YamuxTunnel, build_ws_upgrade_request, compute_ws_accept, generate_ws_key,
+    read_ws_accept_response, read_ws_upgrade_request, tunnel_over_websocket, write_http_error,
+    write_ws_accept_response,
 };
 pub use tunnel::{
     AuthLine, TUNNEL_PROTOCOL_VERSION, TransportKind, TunnelByteStream, TunnelRole, TunnelStream,
     TunnelTransport, decode_auth, decode_auth_reply, decode_connect, decode_connect_reply,
-    encode_auth, encode_auth_reply, encode_connect, encode_connect_reply,
+    encode_auth, encode_auth_reply, encode_connect, encode_connect_reply, proof_for,
     protocol_version_mismatch, read_crlf_line, relay_bidirectional, sanitize_hostname,
-    serve_tunnel_stream,
+    serve_tunnel_stream, verify_proof,
 };
 
 /// The crypto provider the tunnel uses.

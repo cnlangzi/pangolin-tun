@@ -43,7 +43,8 @@ pub const TRANSFER_DEADLINE: Duration = Duration::from_secs(60);
 /// How many bytes a full-duplex transfer carries in each direction.
 pub const FULL_DUPLEX_SIZE: usize = 64 * 1024 * 1024;
 
-/// The bearer token the tun sends.
+/// The token the tun is configured with — it proves possession of it
+/// instead of sending it.
 pub const TOKEN: &str = "secret-token";
 
 /// The name the tun registers under.
@@ -92,8 +93,9 @@ pub enum UpgradeReply {
 
 /// A QUIC session the gateway accepted.
 pub struct QuicSession {
-    /// The tun's AUTH line: token, name, protocol version and the
-    /// diagnostics the tun reported.
+    /// The tun's AUTH line: proof, name, protocol version, the `(ts,
+    /// nonce)` pair the proof covers and the diagnostics the tun
+    /// reported.
     pub auth: AuthLine,
     /// The transport the session runs on.
     pub transport: Arc<dyn TunnelTransport>,

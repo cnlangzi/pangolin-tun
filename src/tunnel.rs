@@ -45,9 +45,10 @@
 //! * **fastwebsockets** is a 2-4×-faster zero-copy WS parser.
 //!   The `permessage-deflate` extension is built in and tuned
 //!   for tun (sliding window).
-//! * **Authorization: Bearer** is the auth channel. The gateway
-//!   validates the token in the WebSocket upgrade callback or, over
-//!   QUIC, on the control stream.
+//! * **A proof of possession** is the auth channel: the tun sends
+//!   `HMAC-SHA256(token, ts || nonce)` instead of the token, and the
+//!   gateway recomputes it — in the WebSocket upgrade callback or,
+//!   over QUIC, on the control stream.
 //! * **One stream per HTTP request / WS connection** — no
 //!   shared-stream multiplexing, no rid correlation. Eliminates the
 //!   msgpack double-parse (ngx struct → tun re-serialize).
@@ -293,20 +294,97 @@ pub fn decode_connect_reply(line: &[u8]) -> Result<std::result::Result<(), Strin
 // QUIC control-stream authentication
 // ---------------------------------------------------------------------------
 
+/// How many characters a proof has: a SHA-256 tag, lower-case hex.
+const PROOF_LEN: usize = 64;
+
+/// How many characters a nonce has: 16 random bytes, lower-case hex.
+const NONCE_LEN: usize = 32;
+
+/// Whether `value` is exactly `len` lower-case hexadecimal characters.
+fn is_lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The proof of possession a tun authenticates with.
+///
+/// ```text
+/// proof = hex_lower( HMAC-SHA256( key = token_bytes, msg = ts_bytes || nonce_bytes ) )
+/// ```
+///
+/// The key is the configured token's UTF-8 bytes; the message is the
+/// ASCII of `ts` immediately followed by the ASCII of `nonce` — no
+/// separator, no trimming and no re-serialisation of either field.
+/// Both fields are canonical (`ts` is ASCII digits, `nonce` is exactly
+/// 32 lower-case hex characters at the end), so the concatenation
+/// parses back unambiguously.
+///
+/// The proof is computed over the exact bytes that are transmitted, so
+/// the two ends cannot disagree about the layout. The verifier
+/// recomputes it over what it received and only *parses* `ts`
+/// afterwards, for its freshness window.
+pub fn proof_for(token: &str, ts: &str, nonce: &str) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(token.as_bytes())
+        .expect("HMAC accepts a key of any length");
+    mac.update(ts.as_bytes());
+    mac.update(nonce.as_bytes());
+    let tag = mac.finalize().into_bytes();
+    let mut out = String::with_capacity(tag.len() * 2);
+    for byte in tag {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Whether `proof` proves possession of `token` for this `(ts, nonce)`
+/// pair.
+///
+/// The comparison is constant time: an XOR fold over two equal-length
+/// strings, with no early return on the first differing byte. The
+/// length check is not constant time — the length is not secret.
+///
+/// A proof that is not 64 lower-case hex characters, and an empty
+/// token, are both `false`; a verifier must never accept an empty key.
+pub fn verify_proof(token: &str, ts: &str, nonce: &str, proof: &str) -> bool {
+    if token.is_empty() || !is_lower_hex(proof, PROOF_LEN) {
+        return false;
+    }
+    let expected = proof_for(token, ts, nonce);
+    let mut difference = 0u8;
+    for (ours, theirs) in expected.bytes().zip(proof.bytes()) {
+        difference |= ours ^ theirs;
+    }
+    difference == 0
+}
+
 /// The tun's authentication line.
 ///
-/// The token and the name identify the tun; the version says which
-/// wire format it speaks; the pid and the hostname are the diagnostics
-/// the gateway records, so an operator can tell which process on which
-/// host a session belongs to.
+/// The proof convinces the gateway that the peer holds the token
+/// without putting the token on the wire; the name identifies the tun
+/// and the version says which wire format it speaks. `ts` and `nonce`
+/// are the raw transmitted bytes the proof was computed over, so a
+/// verifier never re-serialises them. The pid and the hostname are the
+/// diagnostics the gateway records, so an operator can tell which
+/// process on which host a session belongs to.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AuthLine {
-    /// The tun's bearer token.
-    pub token: String,
+    /// The proof of possession: `HMAC-SHA256(token, ts || nonce)`, 64
+    /// lower-case hex characters.
+    pub proof: String,
     /// The tun's registered name.
     pub name: String,
     /// The tunnel protocol version the tun speaks.
     pub version: u32,
+    /// The tun's Unix time in seconds, as transmitted: decimal ASCII.
+    pub ts: String,
+    /// The nonce the proof was computed over, as transmitted: 32
+    /// lower-case hex characters.
+    pub nonce: String,
     /// The tun's process id.
     pub pid: Option<u32>,
     /// The host the tun runs on.
@@ -314,15 +392,21 @@ pub struct AuthLine {
 }
 
 impl std::fmt::Debug for AuthLine {
-    /// Redacts the token.
+    /// Redacts the proof and the nonce.
     ///
-    /// The struct carries the tun's bearer token; the derived `Debug`
-    /// would put the credential into every log line that dumps it.
+    /// The proof and the nonce are the credential now — together with
+    /// `ts` they authenticate a session inside the gateway's freshness
+    /// window — so the derived `Debug` would put a replayable
+    /// credential into every log line that dumps the struct. `ts` is
+    /// not secret: it travels in cleartext and it is what makes a
+    /// wrong clock diagnosable.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthLine")
-            .field("token", &"<redacted>")
+            .field("proof", &"<redacted>")
             .field("name", &self.name)
             .field("version", &self.version)
+            .field("ts", &self.ts)
+            .field("nonce", &"<redacted>")
             .field("pid", &self.pid)
             .field("hostname", &self.hostname)
             .finish()
@@ -357,18 +441,22 @@ pub fn sanitize_hostname(raw: &str) -> Option<String> {
 /// handshake:
 ///
 /// ```text
-/// AUTH <token> <name> <protocol-version>[ pid=<pid>][ hostname=<hostname>]\r\n
+/// AUTH <proof> <name> <protocol-version> ts=<ts> nonce=<nonce>[ pid=<pid>][ hostname=<hostname>]\r\n
 /// ```
 ///
-/// QUIC has no upgrade request to carry the token in, so the tun opens
-/// a control stream and authenticates there. The gateway validates the
-/// token against the `tun` table **before** it opens any request stream
+/// QUIC has no upgrade request to carry the proof in, so the tun opens
+/// a control stream and authenticates there. The gateway verifies the
+/// proof against the `tun` table **before** it opens any request stream
 /// on that connection.
 ///
 /// The pid and the hostname are the diagnostics. Both are optional: a
-/// host that cannot name itself still makes a tunnel.
+/// host that cannot name itself still makes a tunnel. The encoder is
+/// pure: the caller builds canonical values by construction.
 pub fn encode_auth(line: &AuthLine) -> Vec<u8> {
-    let mut text = format!("AUTH {} {} {}", line.token, line.name, line.version);
+    let mut text = format!(
+        "AUTH {} {} {} ts={} nonce={}",
+        line.proof, line.name, line.version, line.ts, line.nonce
+    );
     if let Some(pid) = line.pid {
         let _ = write!(text, " pid={pid}");
     }
@@ -381,10 +469,17 @@ pub fn encode_auth(line: &AuthLine) -> Vec<u8> {
 
 /// Decode an `AUTH` control line.
 ///
-/// The first three fields are the token, the name and the protocol
+/// The first three fields are the proof, the name and the protocol
 /// version, and all three are required. The fields after them are
-/// key-value pairs: `pid` and `hostname` are the diagnostics, and
+/// key-value pairs: `ts` and `nonce` are required and are kept as the
+/// raw transmitted bytes, `pid` and `hostname` are the diagnostics, and
 /// every other key is ignored.
+///
+/// The credential fields are validated: the proof is 64 lower-case hex
+/// characters, the nonce is 32 lower-case hex characters and `ts` is
+/// non-empty ASCII digits. Canonical fields are what make "the MAC
+/// over what arrived" unambiguous, so a line that carries anything else
+/// is refused.
 ///
 /// A diagnostic never refuses a handshake: a `pid` that is not a
 /// number is read as absent, and a hostname is cleaned before it is
@@ -400,9 +495,9 @@ pub fn decode_auth(line: &[u8]) -> Result<AuthLine> {
             "expected an AUTH line, got {masked:?}"
         )));
     }
-    let token = parts
+    let proof = parts
         .next()
-        .ok_or_else(|| TunnelError::Protocol(format!("AUTH line has no token: {masked:?}")))?;
+        .ok_or_else(|| TunnelError::Protocol(format!("AUTH line has no proof: {masked:?}")))?;
     let name = parts
         .next()
         .ok_or_else(|| TunnelError::Protocol(format!("AUTH line has no name: {masked:?}")))?;
@@ -418,8 +513,12 @@ pub fn decode_auth(line: &[u8]) -> Result<AuthLine> {
             ))
         })?;
 
+    let mut ts = None;
+    let mut nonce = None;
     let mut pid = None;
     let mut hostname = None;
+    let mut seen_ts = false;
+    let mut seen_nonce = false;
     let mut seen_pid = false;
     let mut seen_hostname = false;
     for field in parts {
@@ -427,6 +526,14 @@ pub fn decode_auth(line: &[u8]) -> Result<AuthLine> {
             continue;
         };
         match key {
+            "ts" if !seen_ts => {
+                seen_ts = true;
+                ts = Some(value);
+            }
+            "nonce" if !seen_nonce => {
+                seen_nonce = true;
+                nonce = Some(value);
+            }
             "pid" if !seen_pid => {
                 seen_pid = true;
                 pid = value.parse::<u32>().ok();
@@ -439,19 +546,43 @@ pub fn decode_auth(line: &[u8]) -> Result<AuthLine> {
         }
     }
 
+    let ts =
+        ts.ok_or_else(|| TunnelError::Protocol(format!("AUTH line has no ts= field: {masked:?}")))?;
+    let nonce = nonce.ok_or_else(|| {
+        TunnelError::Protocol(format!("AUTH line has no nonce= field: {masked:?}"))
+    })?;
+    if !is_lower_hex(proof, PROOF_LEN) {
+        return Err(TunnelError::Protocol(format!(
+            "AUTH line has a malformed proof: {masked:?}"
+        )));
+    }
+    if !is_lower_hex(nonce, NONCE_LEN) {
+        return Err(TunnelError::Protocol(format!(
+            "AUTH line has a malformed nonce: {masked:?}"
+        )));
+    }
+    if ts.is_empty() || !ts.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(TunnelError::Protocol(format!(
+            "AUTH line has a malformed ts: {masked:?}"
+        )));
+    }
+
     Ok(AuthLine {
-        token: token.to_string(),
+        proof: proof.to_string(),
         name: name.to_string(),
         version,
+        ts: ts.to_string(),
+        nonce: nonce.to_string(),
         pid,
         hostname,
     })
 }
 
-/// The AUTH line with its token masked, for an error message.
+/// The AUTH line with its proof and nonce masked, for an error message.
 ///
-/// The line carries the tun's bearer token and an error message ends
-/// up in the operator's log, so the token never appears in one.
+/// The proof and the nonce are the tun's credential for the gateway's
+/// freshness window and an error message ends up in the operator's
+/// log, so neither ever appears in one.
 fn masked_auth_line(text: &str) -> String {
     let mut masked = String::new();
     for (index, field) in text.split_whitespace().enumerate() {
@@ -460,6 +591,8 @@ fn masked_auth_line(text: &str) -> String {
         }
         if index == 1 {
             masked.push_str("<redacted>");
+        } else if field.starts_with("nonce=") {
+            masked.push_str("nonce=<redacted>");
         } else {
             masked.push_str(field);
         }
@@ -524,7 +657,12 @@ pub fn decode_auth_reply(line: &[u8]) -> Result<std::result::Result<u32, String>
 /// The version travels in its own handshake on each transport: as an
 /// extra header of the WebSocket upgrade request (TCP fallback) and in
 /// the `AUTH` control line (QUIC).
-pub const TUNNEL_PROTOCOL_VERSION: u32 = 3;
+///
+/// Version 4 is the proof of possession: the tun sends
+/// `HMAC-SHA256(token, ts || nonce)` instead of the token, on both
+/// transports. There is no version-3 path — the bearer token is gone,
+/// and the two ends are upgraded together.
+pub const TUNNEL_PROTOCOL_VERSION: u32 = 4;
 
 /// Read a single CRLF-terminated line off a byte stream.
 ///
@@ -890,23 +1028,154 @@ mod tests {
     // QUIC control-stream authentication
     // -------------------------------------------------------------------
 
-    /// The `AUTH` line carries the token, the tun's name and the
-    /// protocol version.
-    #[test]
-    fn auth_line_roundtrips() {
-        let bytes = encode_auth(&AuthLine {
-            token: "secret-token".into(),
+    /// The tun's token in the tests below.
+    const TOKEN: &str = "secret-token";
+
+    /// The timestamp the tests below transmit.
+    const TS: &str = "1700000000";
+
+    /// The nonce the tests below transmit.
+    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+    /// `proof_for(TOKEN, TS, NONCE)` — the layout, pinned.
+    const PROOF: &str = "d35ca1ce1c8745944204542917e19c4ee63b8435c3027ce6debfb27641197eb7";
+
+    /// An `AUTH` line with the credential fields of the tests below.
+    fn auth_line() -> AuthLine {
+        AuthLine {
+            proof: PROOF.into(),
             name: "office".into(),
             version: TUNNEL_PROTOCOL_VERSION,
+            ts: TS.into(),
+            nonce: NONCE.into(),
             pid: None,
             hostname: None,
-        });
+        }
+    }
+
+    /// The `AUTH` line carries the proof, the tun's name, the protocol
+    /// version and the `(ts, nonce)` pair the proof was computed over.
+    #[test]
+    fn auth_line_roundtrips() {
+        let bytes = encode_auth(&auth_line());
         let line = decode_auth(&bytes).unwrap();
-        assert_eq!(line.token, "secret-token");
+        assert_eq!(line.proof, PROOF);
         assert_eq!(line.name, "office");
         assert_eq!(line.version, TUNNEL_PROTOCOL_VERSION);
+        assert_eq!(line.ts, TS);
+        assert_eq!(line.nonce, NONCE);
         assert_eq!(line.pid, None);
         assert_eq!(line.hostname, None);
+    }
+
+    /// The proof is `HMAC-SHA256(key = token, msg = ts || nonce)`, with
+    /// no separator between the two fields.
+    ///
+    /// An implementer in another language builds against this vector:
+    /// two implementations of one byte layout that drift would only
+    /// show up as a handshake that never succeeds.
+    #[test]
+    fn the_proof_pins_the_layout() {
+        assert_eq!(proof_for(TOKEN, TS, NONCE), PROOF);
+    }
+
+    /// The proof covers the token and both fields: a byte that differs
+    /// anywhere in them changes the tag.
+    #[test]
+    fn changing_the_token_the_ts_or_the_nonce_changes_the_proof() {
+        let proof = proof_for(TOKEN, TS, NONCE);
+        assert_ne!(proof, proof_for("secret-token ", TS, NONCE));
+        assert_ne!(proof, proof_for(TOKEN, "1700000001", NONCE));
+        assert_ne!(
+            proof,
+            proof_for(TOKEN, TS, "0123456789abcdef0123456789abcdee")
+        );
+    }
+
+    /// A proof verifies for the pair it was computed over, and for
+    /// nothing else.
+    #[test]
+    fn a_proof_verifies_only_for_its_own_pair() {
+        assert!(verify_proof(TOKEN, TS, NONCE, PROOF));
+        assert!(!verify_proof(TOKEN, "1700000001", NONCE, PROOF));
+        assert!(!verify_proof(
+            TOKEN,
+            TS,
+            "0123456789abcdef0123456789abcdee",
+            PROOF
+        ));
+        assert!(!verify_proof("another-token", TS, NONCE, PROOF));
+        assert!(!verify_proof(
+            TOKEN,
+            TS,
+            NONCE,
+            &proof_for(TOKEN, TS, NONCE).to_uppercase()
+        ));
+    }
+
+    /// A proof that is not 64 lower-case hex characters, and an empty
+    /// token, are both refused — a verifier must never accept an empty
+    /// key, and must never panic on a malformed proof.
+    #[test]
+    fn a_malformed_proof_and_an_empty_token_never_verify() {
+        let short = PROOF[..63].to_string();
+        let long = format!("{PROOF}0");
+        let upper = PROOF.to_uppercase();
+        let not_hex = PROOF.replace('a', "g");
+        for proof in [
+            "",
+            "abc",
+            short.as_str(),
+            long.as_str(),
+            upper.as_str(),
+            not_hex.as_str(),
+        ] {
+            assert!(
+                !verify_proof(TOKEN, TS, NONCE, proof),
+                "a malformed proof must not verify: {proof:?}"
+            );
+        }
+        assert!(!verify_proof("", TS, NONCE, &proof_for("", TS, NONCE)));
+    }
+
+    /// The credential fields are validated: without them the line is
+    /// refused, and so is a field that is not in its canonical shape.
+    #[test]
+    fn an_auth_line_without_a_well_formed_credential_is_refused() {
+        let line = |fields: &str| {
+            decode_auth(
+                format!("AUTH {PROOF} office {TUNNEL_PROTOCOL_VERSION} {fields}\r\n").as_bytes(),
+            )
+        };
+        assert!(
+            line("").is_err(),
+            "a line without ts= and nonce= is refused"
+        );
+        assert!(
+            line(&format!("ts={TS}")).is_err(),
+            "a line without a nonce is refused"
+        );
+        assert!(
+            line(&format!("nonce={NONCE}")).is_err(),
+            "a line without a ts is refused"
+        );
+        for fields in [
+            format!("ts={TS} nonce=abc"),
+            format!("ts={TS} nonce={}", NONCE.to_uppercase()),
+            format!("ts= nonce={NONCE}"),
+            format!("ts=-1 nonce={NONCE}"),
+            format!("ts=1700000000.5 nonce={NONCE}"),
+        ] {
+            assert!(line(&fields).is_err(), "{fields:?} must be refused");
+        }
+        for proof in ["abc", &PROOF.to_uppercase(), &format!("{PROOF}0")] {
+            let err = decode_auth(
+                format!("AUTH {proof} office {TUNNEL_PROTOCOL_VERSION} ts={TS} nonce={NONCE}\r\n")
+                    .as_bytes(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, TunnelError::Protocol(_)), "{err}");
+        }
     }
 
     /// The diagnostics are optional, and the line reads back as it was
@@ -920,11 +1189,9 @@ mod tests {
             (Some(4242), Some("office.example.com".to_string())),
         ] {
             let bytes = encode_auth(&AuthLine {
-                token: "secret-token".into(),
-                name: "office".into(),
-                version: TUNNEL_PROTOCOL_VERSION,
                 pid,
                 hostname: hostname.clone(),
+                ..auth_line()
             });
             let line = decode_auth(&bytes).unwrap();
             assert_eq!(line.pid, pid);
@@ -936,16 +1203,32 @@ mod tests {
     /// order.
     #[test]
     fn the_diagnostics_of_an_auth_line_are_read_in_any_order() {
-        let line = decode_auth(b"AUTH secret-token office 3 hostname=office pid=4242\r\n").unwrap();
+        let line = decode_auth(
+            format!(
+                "AUTH {PROOF} office {TUNNEL_PROTOCOL_VERSION} hostname=office pid=4242 \
+                 ts={TS} nonce={NONCE}\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         assert_eq!(line.pid, Some(4242));
         assert_eq!(line.hostname.as_deref(), Some("office"));
+        assert_eq!(line.ts, TS);
+        assert_eq!(line.nonce, NONCE);
     }
 
     /// A key the reader does not know is ignored: a later version of
     /// the tun may report more than this one understands.
     #[test]
     fn an_unknown_key_of_an_auth_line_is_ignored() {
-        let line = decode_auth(b"AUTH secret-token office 3 colour=blue pid=4242\r\n").unwrap();
+        let line = decode_auth(
+            format!(
+                "AUTH {PROOF} office {TUNNEL_PROTOCOL_VERSION} colour=blue pid=4242 \
+                 ts={TS} nonce={NONCE}\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         assert_eq!(line.pid, Some(4242));
         assert_eq!(line.hostname, None);
     }
@@ -953,7 +1236,13 @@ mod tests {
     /// A field that is not a key-value pair is ignored too.
     #[test]
     fn a_field_without_an_equals_sign_is_ignored() {
-        let line = decode_auth(b"AUTH secret-token office 3 nonsense\r\n").unwrap();
+        let line = decode_auth(
+            format!(
+                "AUTH {PROOF} office {TUNNEL_PROTOCOL_VERSION} nonsense ts={TS} nonce={NONCE}\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         assert_eq!(line.pid, None);
         assert_eq!(line.hostname, None);
     }
@@ -962,10 +1251,19 @@ mod tests {
     /// talk a gateway into a second reading of the same field.
     #[test]
     fn a_repeated_key_of_an_auth_line_keeps_its_first_value() {
-        let line = decode_auth(b"AUTH secret-token office 3 pid=1 pid=2 hostname=a hostname=b\r\n")
-            .unwrap();
+        let line = decode_auth(
+            format!(
+                "AUTH {PROOF} office {TUNNEL_PROTOCOL_VERSION} pid=1 pid=2 hostname=a hostname=b \
+                 ts={TS} ts=1 nonce={NONCE} nonce={}\r\n",
+                "0".repeat(32)
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         assert_eq!(line.pid, Some(1));
         assert_eq!(line.hostname.as_deref(), Some("a"));
+        assert_eq!(line.ts, TS);
+        assert_eq!(line.nonce, NONCE);
     }
 
     /// A pid that is not a number is read as absent: a diagnostic must
@@ -973,9 +1271,14 @@ mod tests {
     #[test]
     fn an_unusable_pid_of_an_auth_line_is_read_as_absent() {
         for value in ["", "abc", "-1", "99999999999"] {
-            let line =
-                decode_auth(format!("AUTH secret-token office 3 pid={value}\r\n").as_bytes())
-                    .unwrap();
+            let line = decode_auth(
+                format!(
+                    "AUTH {PROOF} office {TUNNEL_PROTOCOL_VERSION} pid={value} ts={TS} \
+                     nonce={NONCE}\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
             assert_eq!(line.pid, None, "pid={value:?} must not be read");
         }
     }
@@ -985,9 +1288,14 @@ mod tests {
     #[test]
     fn a_long_hostname_of_an_auth_line_is_cut() {
         let long = "a".repeat(100);
-        let line =
-            decode_auth(format!("AUTH secret-token office 3 hostname={long}\r\n").as_bytes())
-                .unwrap();
+        let line = decode_auth(
+            format!(
+                "AUTH {PROOF} office {TUNNEL_PROTOCOL_VERSION} hostname={long} ts={TS} \
+                 nonce={NONCE}\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         assert_eq!(line.hostname.as_deref().map(str::len), Some(64));
     }
 
@@ -995,7 +1303,14 @@ mod tests {
     /// gets is safe to record.
     #[test]
     fn the_hostname_of_an_auth_line_is_cleaned() {
-        let line = decode_auth(b"AUTH secret-token office 3 hostname=my/host\r\n").unwrap();
+        let line = decode_auth(
+            format!(
+                "AUTH {PROOF} office {TUNNEL_PROTOCOL_VERSION} hostname=my/host ts={TS} \
+                 nonce={NONCE}\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         assert_eq!(line.hostname.as_deref(), Some("myhost"));
     }
 
@@ -1004,7 +1319,14 @@ mod tests {
     /// wire, so a line that reaches a reader never carries one.
     #[test]
     fn a_hostname_of_an_auth_line_ends_at_the_first_space() {
-        let line = decode_auth(b"AUTH secret-token office 3 hostname=my host\r\n").unwrap();
+        let line = decode_auth(
+            format!(
+                "AUTH {PROOF} office {TUNNEL_PROTOCOL_VERSION} hostname=my host ts={TS} \
+                 nonce={NONCE}\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         assert_eq!(line.hostname.as_deref(), Some("my"));
     }
 
@@ -1013,11 +1335,8 @@ mod tests {
     #[test]
     fn an_auth_line_without_a_hostname_carries_none() {
         let bytes = encode_auth(&AuthLine {
-            token: "secret-token".into(),
-            name: "office".into(),
-            version: TUNNEL_PROTOCOL_VERSION,
             pid: Some(4242),
-            hostname: None,
+            ..auth_line()
         });
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(!text.contains("hostname="), "{text}");
@@ -1031,42 +1350,51 @@ mod tests {
     #[test]
     fn an_auth_line_carries_the_cleaned_hostname() {
         let bytes = encode_auth(&AuthLine {
-            token: "secret-token".into(),
-            name: "office".into(),
-            version: TUNNEL_PROTOCOL_VERSION,
-            pid: None,
             hostname: Some("my host\r\nname".into()),
+            ..auth_line()
         });
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains(" hostname=myhostname\r\n"), "{text:?}");
     }
 
-    /// The `Debug` impl redacts the bearer token — a log line that
-    /// dumps the line must not leak the credential.
+    /// The `Debug` impl redacts the proof and the nonce — a log line
+    /// that dumps the line must not leak a replayable credential — and
+    /// keeps `ts`, the name and the diagnostics.
     #[test]
-    fn the_debug_impl_of_an_auth_line_redacts_the_token() {
+    fn the_debug_impl_of_an_auth_line_redacts_the_credential() {
         let line = AuthLine {
-            token: "secret-token".into(),
-            name: "office".into(),
-            version: TUNNEL_PROTOCOL_VERSION,
             pid: Some(4242),
             hostname: Some("office".into()),
+            ..auth_line()
         };
         let dumped = format!("{line:?}");
-        assert!(!dumped.contains("secret-token"), "{dumped}");
+        assert!(!dumped.contains(PROOF), "{dumped}");
+        assert!(!dumped.contains(NONCE), "{dumped}");
         assert!(dumped.contains("<redacted>"), "{dumped}");
+        assert!(dumped.contains(TS), "{dumped}");
+        assert!(dumped.contains("4242"), "{dumped}");
     }
 
-    /// An error that quotes the line must not carry the token: the
-    /// message ends up in the operator's log.
+    /// An error that quotes the line must not carry the proof or the
+    /// nonce: the message ends up in the operator's log.
     #[test]
-    fn an_error_about_an_auth_line_does_not_carry_the_token() {
-        let err = decode_auth(b"NOPE secret-token office 3\r\n").unwrap_err();
-        let message = err.to_string();
-        assert!(!message.contains("secret-token"), "{message}");
-        let err = decode_auth(b"AUTH secret-token office not-a-version\r\n").unwrap_err();
-        let message = err.to_string();
-        assert!(!message.contains("secret-token"), "{message}");
+    fn an_error_about_an_auth_line_does_not_carry_the_credential() {
+        let line =
+            format!("AUTH {PROOF} office {TUNNEL_PROTOCOL_VERSION} ts={TS} nonce={NONCE}\r\n");
+        for broken in [
+            line.replace("AUTH ", "NOPE "),
+            line.replace(&format!(" {TUNNEL_PROTOCOL_VERSION} "), " not-a-version "),
+            line.replace(TS, "not-a-timestamp"),
+            line.replace(NONCE, "abc"),
+            line.replace(PROOF, "abc"),
+            line.replace(&format!(" ts={TS}"), ""),
+            line.replace(&format!(" nonce={NONCE}"), ""),
+        ] {
+            let err = decode_auth(broken.as_bytes()).unwrap_err();
+            let message = err.to_string();
+            assert!(!message.contains(PROOF), "{message}");
+            assert!(!message.contains(NONCE), "{message}");
+        }
     }
 
     /// A hostname keeps only the characters a protocol line and an
@@ -1107,7 +1435,7 @@ mod tests {
     /// format.
     #[test]
     fn auth_line_without_version_is_refused() {
-        let err = decode_auth(b"AUTH token office\r\n").unwrap_err();
+        let err = decode_auth(format!("AUTH {PROOF} office\r\n").as_bytes()).unwrap_err();
         assert!(matches!(err, TunnelError::Protocol(_)), "{err}");
     }
 

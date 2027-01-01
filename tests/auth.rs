@@ -1,8 +1,9 @@
 //! The handshake on both transports.
 //!
 //! QUIC authenticates on a control stream right after the handshake;
-//! the WebSocket/TCP fallback carries the token and the protocol
-//! version in its upgrade request.
+//! the WebSocket/TCP fallback carries the proof of possession and the
+//! protocol version in its upgrade request. Neither transport puts the
+//! token on the wire.
 
 mod common;
 
@@ -10,9 +11,10 @@ use common::{
     AuthReply, DEADLINE, Gateway, LONG_DEADLINE, NAME, QuicMode, TOKEN, UpgradeReply, client,
 };
 use pangolin_tun::{
-    Error, SessionOutcome, TUNNEL_HOSTNAME_HEADER, TUNNEL_PID_HEADER, TUNNEL_PROTOCOL_VERSION,
-    TUNNEL_VERSION_HEADER, TransportKind, TransportSelector, protocol_version_mismatch,
-    sanitize_hostname,
+    Error, SessionOutcome, TUNNEL_HOSTNAME_HEADER, TUNNEL_NONCE_HEADER, TUNNEL_PID_HEADER,
+    TUNNEL_PROOF_HEADER, TUNNEL_PROTOCOL_VERSION, TUNNEL_TS_HEADER, TUNNEL_VERSION_HEADER,
+    TransportKind, TransportSelector, TunSettings, TunnelClient, protocol_version_mismatch,
+    sanitize_hostname, verify_proof,
 };
 
 /// The host the tun runs on, as the tun reports it.
@@ -25,10 +27,11 @@ fn expected_hostname() -> Option<String> {
     sanitize_hostname(&name.to_string_lossy())
 }
 
-/// The AUTH line the tun writes on the control stream carries the
-/// token, the tun's name and the protocol version.
+/// The AUTH line the tun writes on the control stream carries a proof
+/// of possession of the token, the tun's name and the protocol
+/// version — and not the token itself.
 #[tokio::test]
-async fn the_quic_auth_line_carries_the_token_the_name_and_the_version() {
+async fn the_quic_auth_line_carries_the_proof_the_name_and_the_version() {
     let gateway = Gateway::bind(QuicMode::Serve, AuthReply::Accept, UpgradeReply::Accept).await;
     let dir = tempfile::tempdir().unwrap();
     let client = client(dir.path(), &gateway, TransportSelector::Quic);
@@ -38,7 +41,22 @@ async fn the_quic_auth_line_carries_the_token_the_name_and_the_version() {
         .await
         .expect("the gateway must not hang");
 
-    assert_eq!(session.auth.token, TOKEN);
+    assert!(
+        verify_proof(
+            TOKEN,
+            &session.auth.ts,
+            &session.auth.nonce,
+            &session.auth.proof
+        ),
+        "the proof must verify for the transmitted (ts, nonce): {:?}",
+        session.auth
+    );
+    assert!(
+        !session.auth.proof.contains(TOKEN),
+        "the token must not be on the wire"
+    );
+    assert_eq!(session.auth.ts.len(), 10, "the timestamp is Unix seconds");
+    assert_eq!(session.auth.nonce.len(), 32);
     assert_eq!(session.auth.name, NAME);
     assert_eq!(session.auth.version, TUNNEL_PROTOCOL_VERSION);
 
@@ -188,10 +206,10 @@ async fn a_quic_gateway_that_answers_the_auth_line_too_late_is_refused() {
     }
 }
 
-/// The upgrade request carries the bearer token, the tun's name and
-/// the protocol version.
+/// The upgrade request carries the proof of possession, the tun's name
+/// and the protocol version — and no bearer token.
 #[tokio::test]
-async fn the_upgrade_request_carries_the_token_the_name_and_the_version() {
+async fn the_upgrade_request_carries_the_proof_the_name_and_the_version() {
     let gateway = Gateway::bind(QuicMode::Serve, AuthReply::Accept, UpgradeReply::Accept).await;
     let dir = tempfile::tempdir().unwrap();
     let client = client(dir.path(), &gateway, TransportSelector::Tcp);
@@ -201,19 +219,37 @@ async fn the_upgrade_request_carries_the_token_the_name_and_the_version() {
         .await
         .expect("the gateway must not hang");
 
-    assert_eq!(
-        session.upgrade.authorization.as_deref(),
-        Some("Bearer secret-token")
-    );
     assert_eq!(session.upgrade.target, "/tunnel?name=office");
-    let version = session
-        .upgrade
-        .headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(TUNNEL_VERSION_HEADER))
-        .map(|(_, value)| value.as_str());
+    let header = |name: &str| {
+        session
+            .upgrade
+            .headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    };
+    let version = header(TUNNEL_VERSION_HEADER);
     let expected = TUNNEL_PROTOCOL_VERSION.to_string();
     assert_eq!(version, Some(expected.as_str()));
+
+    let proof = header(TUNNEL_PROOF_HEADER).expect("the proof header must be there");
+    let ts = header(TUNNEL_TS_HEADER).expect("the timestamp header must be there");
+    let nonce = header(TUNNEL_NONCE_HEADER).expect("the nonce header must be there");
+    assert!(
+        verify_proof(TOKEN, ts, nonce, proof),
+        "the proof must verify for the transmitted (ts, nonce)"
+    );
+    assert_eq!(ts.len(), 10, "the timestamp is Unix seconds");
+    assert_eq!(nonce.len(), 32);
+    assert!(
+        !session
+            .upgrade
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
+        "the upgrade request must not carry an Authorization header: {:?}",
+        session.upgrade.headers
+    );
 
     session.tunnel.as_ref().unwrap().bridge_abort.abort();
     tokio::time::timeout(DEADLINE, task)
@@ -288,9 +324,27 @@ async fn a_gateway_that_refuses_the_upgrade_is_not_connected() {
     let dir = tempfile::tempdir().unwrap();
     let client = client(dir.path(), &gateway, TransportSelector::Tcp);
 
-    let outcome = tokio::time::timeout(DEADLINE, client.connect_once())
+    let task = tokio::spawn(async move { client.connect_once().await });
+    // The request the gateway refused: the tun's credential is read
+    // back so the refusal message can be checked against it.
+    let session = tokio::time::timeout(DEADLINE, gateway.accept_tcp())
         .await
-        .expect("the connect attempt must not hang");
+        .expect("the gateway must not hang");
+    let header = |name: &str| {
+        session
+            .upgrade
+            .headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    };
+    let proof = header(TUNNEL_PROOF_HEADER).expect("the proof header must be there");
+    let nonce = header(TUNNEL_NONCE_HEADER).expect("the nonce header must be there");
+
+    let outcome = tokio::time::timeout(DEADLINE, task)
+        .await
+        .expect("the connect attempt must not hang")
+        .expect("the client must not panic");
 
     match outcome {
         SessionOutcome::NotConnected { transport, error } => {
@@ -302,6 +356,18 @@ async fn a_gateway_that_refuses_the_upgrade_is_not_connected() {
                 message.contains("Unauthorized"),
                 "the gateway's reason must be carried: {message}"
             );
+            assert!(
+                message.contains("401"),
+                "the status line the gateway answered must be carried: {message}"
+            );
+            assert!(
+                !message.contains(&proof),
+                "the refusal must not carry the proof: {message}"
+            );
+            assert!(
+                !message.contains(&nonce),
+                "the refusal must not carry the nonce: {message}"
+            );
         }
         other => panic!("the session must not have been established: {other:?}"),
     }
@@ -309,6 +375,47 @@ async fn a_gateway_that_refuses_the_upgrade_is_not_connected() {
         gateway.tcp_connections(),
         1,
         "the tun must have dialled the gateway"
+    );
+}
+
+/// A tun without a token never dials: a proof of possession cannot be
+/// computed without a key.
+#[tokio::test]
+async fn an_empty_token_opens_no_connection() {
+    let gateway = Gateway::bind(QuicMode::Serve, AuthReply::Accept, UpgradeReply::Accept).await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = TunnelClient::new(TunSettings {
+        server: gateway.addr.clone(),
+        token: String::new(),
+        name: NAME.to_string(),
+        transport: TransportSelector::Auto,
+        pin_path: dir.path().join("tun.pins"),
+        quic_failure_path: dir.path().join("tun.quic-fail"),
+    });
+
+    let outcome = tokio::time::timeout(DEADLINE, client.connect_once())
+        .await
+        .expect("the connect attempt must not hang");
+
+    match outcome {
+        SessionOutcome::NotConnected { transport, error } => {
+            assert_eq!(transport, None, "no transport may be attempted");
+            assert!(
+                matches!(error, Error::Invalid(_)),
+                "an empty token is an invalid setting: {error}"
+            );
+        }
+        other => panic!("the session must not have been established: {other:?}"),
+    }
+    assert_eq!(
+        gateway.quic_connections(),
+        0,
+        "the tun must not have opened a QUIC connection"
+    );
+    assert_eq!(
+        gateway.tcp_connections(),
+        0,
+        "the tun must not have opened a TCP connection"
     );
 }
 

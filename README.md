@@ -53,41 +53,54 @@ minutes — so a network that blocks UDP does not pay the timeout on every
 reconnect.
 
 A failure that is **not** "the gateway could not be reached" never falls back:
-the fallback is unencrypted, so it would hand the bearer token to whoever is
-presenting the wrong certificate, or carry a token the gateway already
-refused.
+the fallback is unencrypted, so it would hand the relayed traffic and a
+session credential to whoever is presenting the wrong certificate, or to a
+gateway that already refused.
+
+## Authentication
+
+The tun never puts its token on the wire. Every connection attempt carries a
+**proof of possession** over a fresh `(ts, nonce)` pair — `ts` is the tun's
+Unix time in seconds as decimal ASCII, `nonce` is 32 lower-case hex characters
+from a CSPRNG:
+
+```text
+proof = hex_lower( HMAC-SHA256( key = token_bytes, msg = ts_bytes || nonce_bytes ) )
+```
+
+The gateway recomputes the MAC with the token it holds for that tun, then
+checks `ts` against its freshness window and the nonce against its replay
+cache. The layout is specified in `docs/protocol.md`, and the crate exports
+`proof_for` and `verify_proof` so a consumer does not re-implement it.
+
+On the WebSocket/TCP fallback the leg is unencrypted, so the proof is a
+credential for the gateway's freshness window only — a peer that reads the leg
+can replay a captured `(proof, ts, nonce)` inside that window and can read and
+rewrite the tunnel's traffic. What the proof protects is the long-lived token,
+not the session.
 
 ## Compatibility
 
-The wire format is the one of protocol version 3, which 0.4.0 and 0.5.0 both
-speak: a 0.5.0 tun talks to a 0.4.0 gateway and the other way round.
+The wire format is the one of protocol version 4, which only 0.5.0 speaks: a
+0.5.0 tun talks to a 0.5.0 gateway. Version 4 replaces the bearer token with
+the proof of possession on both transports, and the crate keeps no version-3
+path — the two ends are upgraded together. An end that speaks another version
+is refused with a message naming both versions.
 
 What a session can carry is a matter of the transport parameters, and each end
 sets its own. A QUIC session's stream limit is the limit the **receiving** end
 advertises, and a yamux stream's window is the grant of the end that receives
-the bytes. A pair therefore reaches the full numbers only when both ends run
-0.5.0 — every combination works.
+the bytes, so the smaller of the two ends' values applies. Both ends of a
+0.5.0 pair advertise the same numbers:
 
-### QUIC: the streams a session may carry
+| | 0.5.0 |
+| --- | --- |
+| QUIC streams a session may carry | 4096 |
+| yamux window a stream may grow to | 4 MiB |
 
-| Gateway | Tun | The gateway may open | The tun may open |
-| --- | --- | --- | --- |
-| 0.4.0 | 0.4.0 | 100 | 100 |
-| 0.4.0 | 0.5.0 | 4096 | 100 |
-| 0.5.0 | 0.4.0 | 100 | 4096 |
-| 0.5.0 | 0.5.0 | 4096 | 4096 |
-
-The gateway opens a stream per request, so the first column is the one that
-binds: a hundred long-lived requests exhaust it.
-
-### WebSocket over TCP: the window a stream may grow to
-
-| Gateway | Tun | The window |
-| --- | --- | --- |
-| 0.4.0 | 0.4.0 | 256 KiB |
-| 0.4.0 | 0.5.0 | 256 KiB |
-| 0.5.0 | 0.4.0 | 256 KiB |
-| 0.5.0 | 0.5.0 | 4 MiB |
+The gateway opens a stream per request, so the stream limit the gateway
+advertises is the one that binds: a hundred long-lived requests exhaust a
+smaller limit.
 
 The tun's backend handling — the cached addresses, the parallel dial and the
 backend socket without Nagle — is local to the tun and puts nothing new on the
@@ -137,7 +150,7 @@ use pangolin_tun::{TunnelClient, TransportSelector, TunSettings};
 
 let client = TunnelClient::new(TunSettings {
     server: "gateway.example.com:8443".into(),
-    token: "the tun's bearer token".into(),
+    token: "the tun's secret".into(),
     name: "office".into(),
     transport: TransportSelector::Auto,
     pin_path: PathBuf::from("/var/lib/pangolin/tun.pins"),

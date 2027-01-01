@@ -6,7 +6,7 @@
 use pangolin_tun::{
     AuthLine, TUNNEL_PROTOCOL_VERSION, decode_auth, decode_auth_reply, decode_connect,
     decode_connect_reply, encode_auth, encode_auth_reply, encode_connect, encode_connect_reply,
-    protocol_version_mismatch, sanitize_hostname,
+    proof_for, protocol_version_mismatch, sanitize_hostname, verify_proof,
 };
 
 /// The CONNECT instruction is one line, so the client can read it
@@ -34,23 +34,69 @@ fn the_connect_reply_roundtrips() {
     );
 }
 
-/// The AUTH line carries the token, the client's name and the
-/// protocol version.
+/// The AUTH line carries the proof, the client's name, the protocol
+/// version and the `(ts, nonce)` pair the proof was computed over.
 #[test]
 fn the_auth_line_roundtrips() {
     let bytes = encode_auth(&AuthLine {
-        token: "secret-token".into(),
+        proof: proof_for(
+            "secret-token",
+            "1700000000",
+            "0123456789abcdef0123456789abcdef",
+        ),
         name: "office".into(),
         version: TUNNEL_PROTOCOL_VERSION,
+        ts: "1700000000".into(),
+        nonce: "0123456789abcdef0123456789abcdef".into(),
         pid: None,
         hostname: None,
     });
     let line = decode_auth(&bytes).unwrap();
-    assert_eq!(line.token, "secret-token");
+    assert!(verify_proof(
+        "secret-token",
+        &line.ts,
+        &line.nonce,
+        &line.proof
+    ));
     assert_eq!(line.name, "office");
     assert_eq!(line.version, TUNNEL_PROTOCOL_VERSION);
+    assert_eq!(line.ts, "1700000000");
+    assert_eq!(line.nonce, "0123456789abcdef0123456789abcdef");
     assert_eq!(line.pid, None);
     assert_eq!(line.hostname, None);
+}
+
+/// The proof is `HMAC-SHA256(key = token, msg = ts || nonce)`, in
+/// lower-case hex — the layout an implementer in another language
+/// builds against.
+#[test]
+fn the_proof_pins_the_layout() {
+    assert_eq!(
+        proof_for(
+            "secret-token",
+            "1700000000",
+            "0123456789abcdef0123456789abcdef"
+        ),
+        "d35ca1ce1c8745944204542917e19c4ee63b8435c3027ce6debfb27641197eb7"
+    );
+    assert!(verify_proof(
+        "secret-token",
+        "1700000000",
+        "0123456789abcdef0123456789abcdef",
+        "d35ca1ce1c8745944204542917e19c4ee63b8435c3027ce6debfb27641197eb7"
+    ));
+    assert!(!verify_proof(
+        "secret-token",
+        "1700000001",
+        "0123456789abcdef0123456789abcdef",
+        "d35ca1ce1c8745944204542917e19c4ee63b8435c3027ce6debfb27641197eb7"
+    ));
+    assert!(!verify_proof(
+        "",
+        "1700000000",
+        "0123456789abcdef0123456789abcdef",
+        "d35ca1ce1c8745944204542917e19c4ee63b8435c3027ce6debfb27641197eb7"
+    ));
 }
 
 /// The AUTH line carries the tun's diagnostics: the process id and the
@@ -58,9 +104,15 @@ fn the_auth_line_roundtrips() {
 #[test]
 fn the_auth_line_carries_the_diagnostics() {
     let bytes = encode_auth(&AuthLine {
-        token: "secret-token".into(),
+        proof: proof_for(
+            "secret-token",
+            "1700000000",
+            "0123456789abcdef0123456789abcdef",
+        ),
         name: "office".into(),
         version: TUNNEL_PROTOCOL_VERSION,
+        ts: "1700000000".into(),
+        nonce: "0123456789abcdef0123456789abcdef".into(),
         pid: Some(4242),
         hostname: Some("office.example.com".into()),
     });
@@ -74,9 +126,15 @@ fn the_auth_line_carries_the_diagnostics() {
 #[test]
 fn the_auth_line_carries_no_diagnostics_when_there_are_none() {
     let bytes = encode_auth(&AuthLine {
-        token: "secret-token".into(),
+        proof: proof_for(
+            "secret-token",
+            "1700000000",
+            "0123456789abcdef0123456789abcdef",
+        ),
         name: "office".into(),
         version: TUNNEL_PROTOCOL_VERSION,
+        ts: "1700000000".into(),
+        nonce: "0123456789abcdef0123456789abcdef".into(),
         pid: None,
         hostname: None,
     });

@@ -23,6 +23,10 @@ futures-util = "0.3"
 # handshake. The crate forbids unsafe code, so the name cannot be read
 # from the platform API directly.
 gethostname = "1.1"
+# The proof of possession the tun authenticates with: an HMAC-SHA256
+# tag keyed by the tun's token. `0.12` is the generation that shares
+# `digest ^0.10` with the crate's `sha2 = "0.10"`.
+hmac = "0.12"
 log = "0.4"
 parking_lot = "0.12"
 # The tunnel's primary transport. `platform-verifier` is off: the tun

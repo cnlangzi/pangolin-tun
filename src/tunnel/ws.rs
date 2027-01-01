@@ -1,8 +1,8 @@
 //! The WebSocket/TCP transport — the tunnel's fallback.
 //!
 //! It is the transport that existed before QUIC: a WebSocket upgrade
-//! carries the tun's bearer token and the protocol version, and a
-//! yamux session multiplexes the tunnel's byte streams over it.
+//! carries the tun's proof of possession and the protocol version, and
+//! a yamux session multiplexes the tunnel's byte streams over it.
 //!
 //! The transport is **unencrypted** unless the operator put TLS in
 //! front of the gateway, so the client only falls back to it when the
@@ -814,9 +814,10 @@ pub fn compute_ws_accept(key: &str) -> String {
 
 /// A parsed minimal view of a WebSocket upgrade request.
 ///
-/// The `Debug` impl redacts the `Authorization` header: the struct
-/// carries the tun's bearer token, and a `{:?}` dump would put the
-/// credential into the log.
+/// The `Debug` impl redacts the proof and the nonce headers: together
+/// with the timestamp they authenticate a session inside the gateway's
+/// freshness window, and a `{:?}` dump would put that credential into
+/// the log.
 #[derive(Clone)]
 pub struct WsUpgradeRequest {
     /// The request's method — `GET` for an upgrade.
@@ -825,31 +826,31 @@ pub struct WsUpgradeRequest {
     pub target: String,
     /// The HTTP version of the request line.
     pub version: String,
-    /// The `Authorization` header, if the request carried one.
-    pub authorization: Option<String>,
     /// The `Sec-WebSocket-Key` header, if the request carried one.
     pub sec_websocket_key: Option<String>,
     /// Every header of the request, in order. The tunnel protocol
-    /// version travels in [`TUNNEL_VERSION_HEADER`]; the named fields
-    /// above are the ones the handshake itself needs.
+    /// version travels in [`TUNNEL_VERSION_HEADER`] and the credential
+    /// in [`TUNNEL_PROOF_HEADER`], [`TUNNEL_TS_HEADER`] and
+    /// [`TUNNEL_NONCE_HEADER`]; the named fields above are the ones the
+    /// handshake itself needs.
     pub headers: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for WsUpgradeRequest {
-    /// Redacts the `Authorization` header.
+    /// Redacts the proof and the nonce headers.
     ///
-    /// The struct carries the tun's bearer token; the derived `Debug`
-    /// would put it into every log line that dumps the request.
+    /// The proof and the nonce are the tun's credential for the
+    /// gateway's freshness window; the derived `Debug` would put it
+    /// into every log line that dumps the request.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let redact = |name: &str| name.eq_ignore_ascii_case("authorization");
+        let redact = |name: &str| {
+            name.eq_ignore_ascii_case(TUNNEL_PROOF_HEADER)
+                || name.eq_ignore_ascii_case(TUNNEL_NONCE_HEADER)
+        };
         f.debug_struct("WsUpgradeRequest")
             .field("method", &self.method)
             .field("target", &self.target)
             .field("version", &self.version)
-            .field(
-                "authorization",
-                &self.authorization.as_ref().map(|_| "<redacted>"),
-            )
             .field("sec_websocket_key", &self.sec_websocket_key)
             .field(
                 "headers",
@@ -892,6 +893,28 @@ pub const TUNNEL_PID_HEADER: &str = "X-Pangolin-Tunnel-Pid";
 /// handshake does not depend on it.
 pub const TUNNEL_HOSTNAME_HEADER: &str = "X-Pangolin-Tunnel-Hostname";
 
+/// The header the WebSocket/TCP transport carries the tun's proof of
+/// possession in.
+///
+/// The proof is `HMAC-SHA256(token, ts || nonce)` — the gateway
+/// recomputes it over the `ts` and `nonce` it received and never sees
+/// the token itself.
+pub const TUNNEL_PROOF_HEADER: &str = "X-Pangolin-Tunnel-Proof";
+
+/// The header the WebSocket/TCP transport carries the tun's Unix time
+/// in seconds in.
+///
+/// The timestamp travels in cleartext: it is what makes a wrong clock
+/// diagnosable on the tun, and it is part of what the proof covers.
+pub const TUNNEL_TS_HEADER: &str = "X-Pangolin-Tunnel-Ts";
+
+/// The header the WebSocket/TCP transport carries the nonce the proof
+/// was computed over in.
+///
+/// The nonce is fresh for every connection attempt, so two attempts in
+/// the same second still carry different proofs.
+pub const TUNNEL_NONCE_HEADER: &str = "X-Pangolin-Tunnel-Nonce";
+
 /// Read a single WebSocket upgrade request off an arbitrary
 /// `AsyncRead` stream.
 pub async fn read_ws_upgrade_request<R>(r: &mut R) -> Result<WsUpgradeRequest>
@@ -933,7 +956,6 @@ fn parse_ws_upgrade_request(head: &str) -> WsUpgradeRequest {
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("").to_string();
     let version = parts.next().unwrap_or("HTTP/1.1").to_string();
-    let mut authorization = None;
     let mut sec_websocket_key = None;
     let mut headers = Vec::new();
     for line in lines {
@@ -943,9 +965,7 @@ fn parse_ws_upgrade_request(head: &str) -> WsUpgradeRequest {
         if let Some((k, v)) = line.split_once(':') {
             let k_lc = k.trim().to_ascii_lowercase();
             let v = v.trim().to_string();
-            if k_lc == "authorization" {
-                authorization = Some(v.clone());
-            } else if k_lc == "sec-websocket-key" {
+            if k_lc == "sec-websocket-key" {
                 sec_websocket_key = Some(v.clone());
             }
             headers.push((k.trim().to_string(), v));
@@ -955,26 +975,9 @@ fn parse_ws_upgrade_request(head: &str) -> WsUpgradeRequest {
         method,
         target,
         version,
-        authorization,
         sec_websocket_key,
         headers,
     }
-}
-
-/// Extract the `Bearer <token>` from an `Authorization: …`
-/// header value.
-pub fn bearer_token(authorization: Option<&str>) -> Option<String> {
-    let v = authorization?;
-    let mut parts = v.splitn(2, ' ');
-    let scheme = parts.next()?;
-    if !scheme.eq_ignore_ascii_case("Bearer") {
-        return None;
-    }
-    let token = parts.next()?.trim();
-    if token.is_empty() {
-        return None;
-    }
-    Some(token.to_string())
 }
 
 /// Write a `101 Switching Protocols` response to the stream.
@@ -1023,7 +1026,9 @@ where
 /// and then awaits the 101 response.
 ///
 /// `extra_headers` are appended after the built-in ones — the tun's
-/// registration handshake carries the protocol version that way.
+/// handshake carries the proof of possession, the protocol version and
+/// the diagnostics that way. The function takes no credential of its
+/// own, so it has no argument to mis-order.
 ///
 /// Header values are sanitized: CR / LF are stripped so a value
 /// that reached us from the wire can never inject a header into the
@@ -1031,7 +1036,6 @@ where
 pub fn build_ws_upgrade_request(
     path: &str,
     host: &str,
-    token: &str,
     extra_headers: &[(String, String)],
 ) -> (Vec<u8>, String) {
     let key = generate_ws_key();
@@ -1041,8 +1045,7 @@ pub fn build_ws_upgrade_request(
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
          Sec-WebSocket-Key: {key}\r\n\
-         Sec-WebSocket-Version: 13\r\n\
-         Authorization: Bearer {token}\r\n"
+         Sec-WebSocket-Version: 13\r\n"
     );
     for (name, value) in extra_headers {
         req.push_str(name);
@@ -1123,6 +1126,16 @@ mod tests {
 
     use super::*;
     use crate::tunnel::TUNNEL_PROTOCOL_VERSION;
+
+    /// The timestamp the tests below transmit.
+    const TS: &str = "1700000000";
+
+    /// The nonce the tests below transmit.
+    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+    /// A proof in the shape the crate produces: 64 lower-case hex
+    /// characters.
+    const PROOF: &str = "d35ca1ce1c8745944204542917e19c4ee63b8435c3027ce6debfb27641197eb7";
 
     /// Two tunnels connected to each other over a WebSocket.
     fn tunnel_pair() -> (YamuxTunnel, YamuxTunnel) {
@@ -1320,29 +1333,6 @@ mod tests {
         assert_ne!(generate_ws_key(), generate_ws_key());
     }
 
-    /// The bearer token is the tun's credential; the header's scheme
-    /// is case-insensitive and the token itself is kept as it is.
-    #[test]
-    fn the_bearer_token_is_extracted() {
-        assert_eq!(
-            bearer_token(Some("Bearer secret-token")),
-            Some("secret-token".to_string())
-        );
-        assert_eq!(
-            bearer_token(Some("bearer secret-token")),
-            Some("secret-token".to_string())
-        );
-    }
-
-    /// A header that is not a bearer token yields no token — the
-    /// gateway must not accept another scheme.
-    #[test]
-    fn a_non_bearer_header_yields_no_token() {
-        assert_eq!(bearer_token(Some("Basic dXNlcjpwYXNz")), None);
-        assert_eq!(bearer_token(Some("Bearer   ")), None);
-        assert_eq!(bearer_token(None), None);
-    }
-
     /// The upgrade request is parsed into its parts, and the protocol
     /// version header is one of them.
     #[tokio::test]
@@ -1352,8 +1342,10 @@ mod tests {
             "GET /tunnel?name=office HTTP/1.1\r\n\
              Host: gateway.example:8080\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             Authorization: Bearer secret-token\r\n\
              {TUNNEL_VERSION_HEADER}: {TUNNEL_PROTOCOL_VERSION}\r\n\
+             {TUNNEL_PROOF_HEADER}: {PROOF}\r\n\
+             {TUNNEL_TS_HEADER}: {TS}\r\n\
+             {TUNNEL_NONCE_HEADER}: {NONCE}\r\n\
              \r\n"
         );
         server.write_all(head.as_bytes()).await.unwrap();
@@ -1364,34 +1356,54 @@ mod tests {
             request.sec_websocket_key.as_deref(),
             Some("dGhlIHNhbXBsZSBub25jZQ==")
         );
-        assert_eq!(
-            request.authorization.as_deref(),
-            Some("Bearer secret-token")
-        );
-        let version = request
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(TUNNEL_VERSION_HEADER))
-            .map(|(_, v)| v.as_str());
+        // Every header of the request stays in `headers`, so a reader
+        // finds the credential by its constant name.
+        let header = |name: &str| {
+            request
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        let version = header(TUNNEL_VERSION_HEADER);
         let expected = TUNNEL_PROTOCOL_VERSION.to_string();
         assert_eq!(version, Some(expected.as_str()));
+        assert_eq!(header(TUNNEL_PROOF_HEADER), Some(PROOF));
+        assert_eq!(header(TUNNEL_TS_HEADER), Some(TS));
+        assert_eq!(header(TUNNEL_NONCE_HEADER), Some(NONCE));
+        assert!(
+            !request
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+            "the request must not carry an Authorization header: {:?}",
+            request.headers
+        );
     }
 
-    /// The `Debug` impl redacts the bearer token — a log line that
-    /// dumps the request must not leak the credential.
+    /// The `Debug` impl redacts the proof and the nonce headers — a log
+    /// line that dumps the request must not leak the credential — and
+    /// keeps the timestamp, which travels in cleartext.
     #[test]
-    fn the_debug_impl_redacts_the_authorization_header() {
+    fn the_debug_impl_redacts_the_proof_and_the_nonce_headers() {
         let request = WsUpgradeRequest {
             method: "GET".into(),
             target: "/tunnel".into(),
             version: "HTTP/1.1".into(),
-            authorization: Some("Bearer secret-token".into()),
             sec_websocket_key: None,
-            headers: vec![("Authorization".into(), "Bearer secret-token".into())],
+            headers: vec![
+                (TUNNEL_PROOF_HEADER.into(), PROOF.into()),
+                (TUNNEL_TS_HEADER.into(), TS.into()),
+                (TUNNEL_NONCE_HEADER.into(), NONCE.into()),
+                (TUNNEL_PID_HEADER.into(), "4242".into()),
+            ],
         };
         let dumped = format!("{request:?}");
-        assert!(!dumped.contains("secret-token"), "{dumped}");
+        assert!(!dumped.contains(PROOF), "{dumped}");
+        assert!(!dumped.contains(NONCE), "{dumped}");
         assert!(dumped.contains("<redacted>"), "{dumped}");
+        assert!(dumped.contains(TS), "{dumped}");
+        assert!(dumped.contains("4242"), "{dumped}");
     }
 
     /// The bytes that follow the 101 response are the first frames
@@ -1425,8 +1437,7 @@ mod tests {
             TUNNEL_VERSION_HEADER.to_string(),
             TUNNEL_PROTOCOL_VERSION.to_string(),
         )];
-        let (bytes, key) =
-            build_ws_upgrade_request("/tunnel?name=office", "gw:8080", "tok", &extra);
+        let (bytes, key) = build_ws_upgrade_request("/tunnel?name=office", "gw:8080", &extra);
         let text = String::from_utf8(bytes).unwrap();
         assert!(
             text.contains(&format!(
@@ -1434,9 +1445,40 @@ mod tests {
             )),
             "{text}"
         );
-        assert!(text.contains("Authorization: Bearer tok\r\n"), "{text}");
         assert!(
             text.contains(&format!("Sec-WebSocket-Key: {key}\r\n")),
+            "{text}"
+        );
+    }
+
+    /// The upgrade request carries no bearer token: the credential is
+    /// the proof, and a line named `Authorization` would be a bearer
+    /// path that survived.
+    #[test]
+    fn the_upgrade_request_carries_no_authorization_header() {
+        let extra = vec![
+            (TUNNEL_PROOF_HEADER.to_string(), PROOF.to_string()),
+            (TUNNEL_TS_HEADER.to_string(), TS.to_string()),
+            (TUNNEL_NONCE_HEADER.to_string(), NONCE.to_string()),
+        ];
+        let (bytes, _) = build_ws_upgrade_request("/tunnel?name=office", "gw:8080", &extra);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            !text.lines().any(|line| line
+                .split_once(':')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"))),
+            "the request must not carry an Authorization header: {text}"
+        );
+        assert!(
+            text.contains(&format!("{TUNNEL_PROOF_HEADER}: {PROOF}\r\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("{TUNNEL_TS_HEADER}: {TS}\r\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("{TUNNEL_NONCE_HEADER}: {NONCE}\r\n")),
             "{text}"
         );
     }
@@ -1448,7 +1490,7 @@ mod tests {
     #[test]
     fn the_upgrade_request_sanitizes_the_header_values() {
         let extra = vec![("X-Test".to_string(), "a\r\nX-Injected: yes".to_string())];
-        let (bytes, _) = build_ws_upgrade_request("/tunnel", "gw:8080", "tok", &extra);
+        let (bytes, _) = build_ws_upgrade_request("/tunnel", "gw:8080", &extra);
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("X-Test: aX-Injected: yes\r\n"), "{text}");
         assert!(

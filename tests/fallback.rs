@@ -13,7 +13,9 @@ use common::{
     connect_to, echo_backend, round_trip, unix_now,
 };
 use pangolin_tun::client::QUIC_PROBE_SKIP_SECS;
-use pangolin_tun::{Error, SessionOutcome, TransportKind, TransportSelector, TunSettings};
+use pangolin_tun::{
+    Error, SessionOutcome, TransportKind, TransportSelector, TunSettings, verify_proof,
+};
 
 /// With both transports served, the session runs over QUIC.
 #[tokio::test]
@@ -233,8 +235,9 @@ async fn a_tcp_pinned_client_never_contacts_quic() {
     );
 }
 
-/// A gateway whose certificate is not pinned does not get the bearer
-/// token in cleartext: the tun refuses instead of falling back.
+/// A gateway whose certificate is not pinned does not get the relayed
+/// traffic or a session credential in cleartext: the tun refuses
+/// instead of falling back.
 #[tokio::test]
 async fn an_untrusted_gateway_does_not_fall_back() {
     let gateway = Gateway::bind(QuicMode::Serve, AuthReply::Accept, UpgradeReply::Accept).await;
@@ -272,12 +275,13 @@ async fn an_untrusted_gateway_does_not_fall_back() {
     assert_eq!(
         gateway.tcp_connections(),
         0,
-        "the bearer token must not have travelled in cleartext"
+        "the tun must not have opened a TCP connection"
     );
 }
 
 /// A gateway that refuses the session was reached: falling back would
-/// carry the same token in cleartext, for no gain.
+/// carry the relayed traffic and a session credential in cleartext,
+/// for no gain.
 #[tokio::test]
 async fn a_refused_session_does_not_fall_back() {
     let gateway = Gateway::bind(
@@ -293,7 +297,15 @@ async fn a_refused_session_does_not_fall_back() {
     let session = tokio::time::timeout(DEADLINE, gateway.accept_quic())
         .await
         .expect("the gateway must not hang");
-    assert_eq!(session.auth.token, TOKEN);
+    assert!(
+        verify_proof(
+            TOKEN,
+            &session.auth.ts,
+            &session.auth.nonce,
+            &session.auth.proof
+        ),
+        "the proof must verify for the transmitted (ts, nonce)"
+    );
 
     let outcome = tokio::time::timeout(DEADLINE, task)
         .await
@@ -325,14 +337,15 @@ async fn a_refused_session_does_not_fall_back() {
     );
 }
 
-/// A host that is not a tunnel gateway never receives the bearer
-/// token.
+/// A host that is not a tunnel gateway never receives a session
+/// credential.
 ///
 /// The host answers QUIC but refuses our protocol: the fallback is
-/// unencrypted, and falling back would hand the bearer token to a
-/// host that just proved it is not the gateway.
+/// unencrypted, and falling back would hand the relayed traffic and a
+/// session credential to a host that just proved it is not the
+/// gateway.
 #[tokio::test]
-async fn a_host_that_is_not_a_tunnel_gateway_never_receives_the_token() {
+async fn a_host_that_is_not_a_tunnel_gateway_never_receives_a_session_credential() {
     let gateway = Gateway::bind(
         QuicMode::Foreign,
         AuthReply::Accept,
@@ -370,7 +383,7 @@ async fn a_host_that_is_not_a_tunnel_gateway_never_receives_the_token() {
     assert_eq!(
         gateway.tcp_connections(),
         0,
-        "the bearer token must not have travelled in cleartext"
+        "the tun must not have opened a TCP connection"
     );
 }
 

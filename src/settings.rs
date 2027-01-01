@@ -47,13 +47,26 @@ impl std::fmt::Display for TransportSelector {
 /// The crate has no opinion about where the values came from: a
 /// configuration file, an environment variable, a command-line flag
 /// or a test fixture are all the caller's business.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The `Debug` impl redacts the token: the derived one would print the
+/// configured secret into every log line that dumps the settings.
+#[derive(Clone, PartialEq, Eq)]
 pub struct TunSettings {
     /// The gateway's tunnel endpoint, `host:port`.
     pub server: String,
-    /// The bearer token the gateway validates against the `tun` table.
+    /// The tun's secret, which the gateway validates against the `tun`
+    /// table.
+    ///
+    /// The token never crosses the wire: the client proves possession
+    /// of it with `HMAC-SHA256(token, ts || nonce)` on both
+    /// transports.
     pub token: String,
     /// This tun's name, as registered on the gateway.
+    ///
+    /// The name travels in the `AUTH` line and in the
+    /// `/tunnel?name=…` query of the upgrade request: one that is
+    /// empty, or that carries a control character, whitespace or one
+    /// of `&`, `#`, `?`, `%`, is refused before the client dials.
     pub name: String,
     /// Which transport to use: `auto` prefers QUIC and falls back.
     pub transport: TransportSelector,
@@ -61,6 +74,20 @@ pub struct TunSettings {
     pub pin_path: PathBuf,
     /// Where the time of the last failed QUIC attempt is kept.
     pub quic_failure_path: PathBuf,
+}
+
+impl std::fmt::Debug for TunSettings {
+    /// Redacts the token.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TunSettings")
+            .field("server", &self.server)
+            .field("token", &"<redacted>")
+            .field("name", &self.name)
+            .field("transport", &self.transport)
+            .field("pin_path", &self.pin_path)
+            .field("quic_failure_path", &self.quic_failure_path)
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -83,5 +110,23 @@ mod tests {
     #[test]
     fn the_default_is_auto() {
         assert_eq!(TransportSelector::default(), TransportSelector::Auto);
+    }
+
+    /// The `Debug` impl redacts the token — a log line that dumps the
+    /// settings must not leak the configured secret.
+    #[test]
+    fn the_debug_impl_redacts_the_token() {
+        let settings = TunSettings {
+            server: "gateway.example.com:8443".into(),
+            token: "secret-token".into(),
+            name: "office".into(),
+            transport: TransportSelector::Auto,
+            pin_path: PathBuf::from("/var/lib/pangolin/tun.pins"),
+            quic_failure_path: PathBuf::from("/var/lib/pangolin/tun.quic-fail"),
+        };
+        let dumped = format!("{settings:?}");
+        assert!(!dumped.contains("secret-token"), "{dumped}");
+        assert!(dumped.contains("<redacted>"), "{dumped}");
+        assert!(dumped.contains("office"), "{dumped}");
     }
 }
