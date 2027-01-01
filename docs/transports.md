@@ -24,9 +24,10 @@ proof = hex_lower( HMAC-SHA256( key = token_bytes, msg = ts_bytes || nonce_bytes
 
 The gateway recomputes the MAC with the token it holds for that tun and
 compares it; it then checks `ts` against its freshness window and the nonce
-against its replay cache. The layout is specified in
-[protocol.md](protocol.md) — an implementer in another language needs nothing
-else.
+against its replay cache. The width of that window and the lifetime of that
+cache are the gateway's policy, not the protocol's. The layout is specified
+in [protocol.md](protocol.md) — an implementer in another language needs
+nothing else.
 
 The proof is drawn once per attempt, so a QUIC attempt that falls back to TCP
 sends a different one, and two attempts in the same second still carry

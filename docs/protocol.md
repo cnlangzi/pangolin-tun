@@ -125,6 +125,12 @@ The verifier recomputes the MAC over the bytes it **received** and only
 parsed value into the MAC. An empty token is never a key: a verifier refuses
 it, and a client refuses to connect without one.
 
+How wide that freshness window is, and how long a verifier remembers a nonce
+it has already seen, are the **verifier's policy**: the protocol fixes
+neither, and this crate carries no constant for them. A verifier that accepts
+a proof outside its window, or one it has already accepted, accepts a
+replayed handshake.
+
 Worked vector:
 
 ```text
